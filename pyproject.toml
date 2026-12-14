@@ -1,0 +1,46 @@
+[project]
+name = "safaripilot"
+version = "0.1.0"
+description = "MCP server that lets Claude use your real Safari, on the sites you allow"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "claude", "safari", "applescript", "browser-automation", "macos"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Browsers",
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=2.3,<3",
+]
+
+[project.scripts]
+safaripilot = "safaripilot.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.10,<0.13"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.14",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["live: needs Safari with 'Allow JavaScript from Apple Events' turned on"]
+addopts = "-m 'not live'"

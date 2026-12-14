@@ -1,0 +1,139 @@
+# safaripilot
+
+Let Claude use your real Safari: your windows, your tabs, your logins, but only on the sites you allow.
+It works with Claude Code and Claude Desktop, kind of like Claude in Chrome but for Safari. It's
+inspired by [zenpilot](https://github.com/beSaif/zenpilot), which does the same for Zen.
+
+There's no browser extension. safaripilot is an MCP server that drives Safari through Apple Events,
+which are built into macOS.
+
+## Install
+
+You need macOS, Safari, and [uv](https://docs.astral.sh/uv/).
+
+```sh
+uv tool install git+https://github.com/jumainahkhan/safaripilot   # or, from a clone: uv tool install .
+safaripilot setup
+```
+
+`setup` checks that Safari will take scripts from safaripilot, asks which Safari profile and sites
+Claude may use, and connects safaripilot to Claude Code and Claude Desktop. Restart Claude Desktop
+afterwards.
+
+### Safari settings (one time)
+
+1. Safari → Settings → Advanced: turn on **Show features for web developers**.
+2. Safari → Settings → Developer: turn on **Allow JavaScript from Apple Events**.
+
+The first time Claude acts, macOS asks whether your terminal (or Claude) may control Safari. Click
+**Allow**. Screenshots also need **Screen & System Audio Recording**, and `press_key` with
+`native=true` needs **Accessibility**. Both are in System Settings → Privacy & Security.
+
+`safaripilot doctor` checks all of this and tells you what to fix.
+
+## Use it
+
+Just ask Claude: *"open news.ycombinator.com in Safari and summarise the top 5 posts"*.
+
+- **Allow this site?** When Claude needs a site you haven't allowed, a popup asks: *Don't Allow*,
+  *Always Allow* or *Allow for 12 Hours*. After *Don't Allow* it won't ask again for 10 minutes.
+- **The glow and the badge.** While Claude acts in a tab, a blue glow goes around the page and a
+  badge in the bottom-left corner says what it's doing. **Pause** holds Claude's actions until you
+  press **Resume**. **Stop** stops Claude, and it asks you how to go on. If it tries again anyway, a
+  popup asks whether to let it continue.
+- **Captchas.** Claude doesn't solve them. When one shows up, safaripilot brings the tab forward,
+  sends you a notification and waits for you to solve it.
+- **Profiles.** If you use Safari profiles (Personal, Work…), `setup` asks which one Claude uses.
+  It then only sees and opens tabs in that profile's windows. Private windows are always left out,
+  because Safari hides their pages from scripts.
+
+## What Claude can do
+
+| | Tools |
+|---|---|
+| Tabs | `list_tabs`, `new_tab`, `switch_tab`, `close_tab` |
+| Browse | `navigate`, `history` (back, forward, reload), `read_page`, `find`, `get_text`, `scroll`, `wait_for`, `screenshot` |
+| Act | `click` (and double or right click), `type`, `select`, `fill_form`, `hover`, `press_key`, `handle_dialog` |
+| Debug | `read_console`, `read_network` |
+
+Pages come back as an outline of headings, text and controls with refs (`button "Order" [r12]`)
+that Claude clicks and types into. Each action reports what changed, or the new page if one loaded.
+
+## Staying safe
+
+- **Allowlist.** Claude only reads and acts on sites you've allowed. Add one with
+  `safaripilot allow github.com` (subdomains count too).
+- **Links are checked before clicking.** If a link or form would go to a site you haven't allowed,
+  safaripilot asks you first. If the page's own script sends the tab somewhere else, safaripilot
+  goes back right away and tells Claude. Unlike zenpilot, it can't stop that request before it's
+  sent, because Safari offers no way to intercept navigation.
+- **This is your real Safari.** You're logged in, so a shady page could try to trick Claude into
+  doing things in your accounts. Only allow sites you trust, and watch what it does.
+- **Read-only mode.** `safaripilot config set read_only true` lets Claude look but not click,
+  type or navigate.
+- **Log.** Every call is written to `~/.local/state/safaripilot/audit.jsonl`. Typed text isn't
+  logged, only its length. `safaripilot log` shows it.
+- **Dialogs.** A page's `confirm()` and `prompt()` are answered *Cancel* unless Claude calls
+  `handle_dialog` first, so Claude never accepts something by accident.
+- **When you're done**, you can turn off *Allow JavaScript from Apple Events* again. While it's on,
+  any app you've given the Automation permission for Safari can run scripts in your tabs.
+
+## How it differs from zenpilot
+
+Zen speaks WebDriver BiDi, a real remote-control protocol. Safari doesn't, for your everyday
+windows (`safaridriver` only drives separate, empty automation windows). So safaripilot runs its
+script inside each page with AppleScript's `do JavaScript`. That has trade-offs:
+
+- **Clicks and typing are simulated inside the page.** They work on almost every site, including
+  React and other framework forms, but a page can tell they aren't real (`isTrusted` is false). If
+  a site ignores them, Claude can use `press_key` with `native=true`, which sends real keystrokes.
+- **Only same-site frames.** Claude can read and act inside frames from the same site, not inside
+  another site's frame (embedded payment forms, for example).
+- **The page can see safaripilot's script.** It runs in the page's own world, so a hostile page
+  could interfere with it. That's another reason to allow only sites you trust.
+- **Network info is limited** to what the page itself can see (URLs, timing, sizes, and status
+  where Safari reports it). There are no bodies, headers, HAR export or request mocking.
+- **Tab ids are `window/index`** (like `6192/3`), because Safari gives tabs no lasting id.
+  safaripilot follows a tab when an earlier tab closes, but `list_tabs` always has the current ids.
+- **No file uploads** (Safari won't let a script fill a file input).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `safaripilot setup` | Set everything up |
+| `safaripilot allow [site...]` | Allow sites. `--remove` takes them off. No sites lists them. |
+| `safaripilot doctor` | Check your setup and say how to fix anything that's broken (`--json` too) |
+| `safaripilot config` | `path`, `get [key]`, `set key value`, `edit` |
+| `safaripilot log` | Show what Claude did lately. `-n 200` for more, `--errors` for failures only |
+| `safaripilot uninstall` | Disconnect from Claude. `--purge` also deletes settings and the log |
+
+## Settings
+
+`~/.config/safaripilot/config.toml`. Changes apply right away.
+
+```toml
+allowlist = ["localhost", "127.0.0.1"]   # "example.com" covers its subdomains too
+read_only = false                        # true: Claude can look but not click, type or navigate
+profile = ""                             # Safari profile Claude uses (e.g. "Personal"); "" = any window
+prompts = true                           # ask in a popup when Claude needs a site you haven't allowed
+audit_redact_urls = false                # true: leave ?query and #fragment out of the log
+dangerously_allow_all_sites = false      # skips the allowlist. Please don't.
+```
+
+## Hacking on it
+
+```sh
+uv sync
+uv run pytest          # unit tests, plus end-to-end tests in real WebKit (needs Xcode's swiftc)
+uv run ruff check src tests
+scripts/live-test.sh   # against your real Safari, in a new tab on a local test page
+```
+
+The end-to-end tests run the real server against a small headless WebKit app
+(`tests/harness/webkit.swift`) that stands in for Safari, so the page script is tested in the same
+engine without touching your browser.
+
+## License
+
+[MIT](LICENSE)

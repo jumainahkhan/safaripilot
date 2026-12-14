@@ -1,0 +1,278 @@
+"""Talks to Safari through osascript (JavaScript for Automation).
+
+Safari has no remote-control protocol for your everyday windows (safaridriver only drives separate,
+empty automation windows), so safaripilot uses Apple Events: list windows and tabs, open, switch and
+close tabs, set a tab's URL, and run JavaScript in a tab with `doJavaScript`. That last one needs
+Safari's "Allow JavaScript from Apple Events" setting, and the app running safaripilot needs the
+Automation permission for Safari.
+
+A tab is addressed as "<window id>/<tab index>". Safari gives tabs no lasting id, so indexes shift
+when a tab before them closes; the caller checks a tab's URL before acting on it.
+"""
+
+import asyncio
+import json
+import os
+import secrets
+import shutil
+import tempfile
+from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import Path
+
+PAGE_JS = files("safaripilot").joinpath("page.js").read_text()
+OSASCRIPT = "/usr/bin/osascript"
+TIMEOUT = 30.0
+
+ENABLE_JS_HELP = (
+    "Safari won't run scripts from other apps yet. In Safari, open Settings → Advanced and turn on "
+    "'Show features for web developers', then in Settings → Developer turn on "
+    "'Allow JavaScript from Apple Events'. Run `safaripilot doctor` to check."
+)
+AUTOMATION_HELP = (
+    "macOS hasn't let this app control Safari. Open System Settings → Privacy & Security → Automation, "
+    "find the app running safaripilot (your terminal, or Claude) and turn on Safari under it."
+)
+
+# One JXA script with subcommands. argv[0] is the command, the rest its arguments.
+JXA = r"""
+function run(argv) {
+  const s = Application('Safari');
+  const cmd = argv[0];
+  const tab = (w, t) => s.windows.byId(parseInt(w, 10)).tabs[parseInt(t, 10) - 1];
+  if (cmd === 'list') {
+    const ids = s.windows.id(), names = s.windows.name();
+    const out = [];
+    for (let i = 0; i < ids.length; i++) {
+      const w = s.windows.byId(ids[i]);
+      let urls = [], titles = [], cur = 0, visible = true, mini = false;
+      try { urls = w.tabs.url(); titles = w.tabs.name(); cur = w.currentTab.index(); } catch (e) {}
+      try { visible = w.visible(); mini = w.miniaturized(); } catch (e) {}
+      out.push({id: ids[i], name: names[i] || '', current: cur, visible, mini, urls, titles});
+    }
+    return JSON.stringify(out);
+  }
+  if (cmd === 'js') return s.doJavaScript(argv[3], {in: tab(argv[1], argv[2])});
+  if (cmd === 'url') { const t = tab(argv[1], argv[2]); return JSON.stringify({url: t.url(), title: t.name()}); }
+  if (cmd === 'go') { tab(argv[1], argv[2]).url = argv[3]; return '{}'; }
+  if (cmd === 'show') {
+    const w = s.windows.byId(parseInt(argv[1], 10));
+    w.currentTab = w.tabs[parseInt(argv[2], 10) - 1];
+    return '{}';
+  }
+  if (cmd === 'close') { tab(argv[1], argv[2]).close(); return '{}'; }
+  if (cmd === 'new') {
+    const w = s.windows.byId(parseInt(argv[1], 10));
+    const t = s.Tab({url: argv[2] || 'about:blank'});
+    w.tabs.push(t);
+    const n = w.tabs.length;
+    if (argv[3] === 'show') w.currentTab = w.tabs[n - 1];
+    return JSON.stringify({index: n});
+  }
+  if (cmd === 'window') {
+    s.Document().make();
+    delay(0.3);
+    return JSON.stringify({id: s.windows[0].id()});
+  }
+  throw new Error('unknown command ' + cmd);
+}
+"""
+
+
+class SafariError(Exception):
+    """Something Safari or macOS refused, with a message meant for Claude and the user."""
+
+
+class PageError(Exception):
+    """page.js threw: a missing ref, a field that can't take text, and so on."""
+
+
+class Stopped(Exception):
+    """The user pressed Stop on the badge."""
+
+
+@dataclass
+class Tab:
+    window: int
+    index: int
+    url: str
+    title: str
+    window_name: str = ""
+    front: bool = False  # the current tab of its window
+
+    @property
+    def id(self) -> str:
+        return f"{self.window}/{self.index}"
+
+
+def parse_tab_id(tab_id: str) -> tuple[int, int]:
+    try:
+        w, t = tab_id.strip().split("/")
+        return int(w), int(t)
+    except ValueError as e:
+        raise SafariError(f"'{tab_id}' isn't a tab id. Tab ids look like 6192/3; call list_tabs.") from e
+
+
+def _explain(stderr: str) -> str:
+    if "Allow JavaScript from Apple Events" in stderr:
+        return ENABLE_JS_HELP
+    if "-1743" in stderr or "Not authorized to send Apple events" in stderr:
+        return AUTOMATION_HELP
+    if "-600" in stderr or "isn't running" in stderr or "Application isn't running" in stderr:
+        return "Safari isn't running. Open Safari and try again."
+    if "Invalid index" in stderr or "-1719" in stderr or "Can't get object" in stderr or "-1728" in stderr:
+        return "That tab or window is gone. Call list_tabs for current ids."
+    msg = stderr.strip().splitlines()[-1] if stderr.strip() else "osascript failed"
+    return msg.split("execution error: ")[-1]
+
+
+class Safari:
+    """Async wrapper around osascript. One instance per server; token names this session's refs."""
+
+    def __init__(self, token: str | None = None, runner=None):
+        self.token = token or secrets.token_hex(4)
+        self._run = runner or self._osascript
+
+    async def _osascript(self, args: list[str], timeout: float = TIMEOUT) -> str:
+        proc = await asyncio.create_subprocess_exec(
+            OSASCRIPT,
+            "-l",
+            "JavaScript",
+            "-e",
+            JXA,
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        except TimeoutError:
+            proc.kill()
+            raise SafariError(
+                "Safari didn't answer in time. A page may be showing a dialog or be busy; "
+                "check the tab, then try again."
+            ) from None
+        if proc.returncode != 0:
+            raise SafariError(_explain(err.decode(errors="replace")))
+        return out.decode(errors="replace").rstrip("\n")
+
+    async def tabs(self) -> list[Tab]:
+        raw = json.loads(await self._run(["list"]))
+        out = []
+        for w in raw:
+            for i, (url, title) in enumerate(zip(w["urls"], w["titles"], strict=False), start=1):
+                if url == "":  # private windows hide their URLs from scripts; leave them alone
+                    continue
+                out.append(Tab(w["id"], i, url or "", title or "", w["name"], i == w["current"]))
+        return out
+
+    async def windows(self) -> list[dict]:
+        return json.loads(await self._run(["list"]))
+
+    async def tab_url(self, window: int, index: int) -> tuple[str, str]:
+        d = json.loads(await self._run(["url", str(window), str(index)]))
+        return d.get("url") or "", d.get("title") or ""
+
+    async def go(self, window: int, index: int, url: str) -> None:
+        await self._run(["go", str(window), str(index), url])
+
+    async def show(self, window: int, index: int) -> None:
+        await self._run(["show", str(window), str(index)])
+
+    async def close(self, window: int, index: int) -> None:
+        await self._run(["close", str(window), str(index)])
+
+    async def new_tab(self, window: int, url: str | None, show: bool = True) -> int:
+        d = json.loads(await self._run(["new", str(window), url or "about:blank", "show" if show else ""]))
+        return int(d["index"])
+
+    async def new_window(self) -> int:
+        return int(json.loads(await self._run(["window"]))["id"])
+
+    async def page(self, window: int, index: int, cmd: str, args: dict | None = None, timeout: float = TIMEOUT) -> dict:
+        """Run a page.js command in a tab and return its result."""
+        js = f"{PAGE_JS}({json.dumps(cmd)}, {json.dumps(args or {})}, {json.dumps(self.token)})"
+        try:
+            raw = await self._run(["js", str(window), str(index), js], timeout)
+        except SafariError as e:
+            if "missing value" in str(e):
+                raise SafariError("Safari can't run scripts in that tab (a start page or Safari's own page).") from e
+            raise
+        if not raw or raw == "missing value" or raw == "undefined":
+            raise SafariError(
+                "Safari can't run scripts in that tab. It may be a start page, a PDF, or a page still loading."
+            )
+        try:
+            result = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise SafariError(f"Unexpected answer from the page: {raw[:200]}") from e
+        if not result.get("ok"):
+            if result.get("stopped"):
+                raise Stopped(result.get("error", "Stopped"))
+            raise PageError(result.get("error", "the page script failed"))
+        return result
+
+    async def screenshot(self, window: int, crop, max_size: int) -> bytes:
+        """Capture a window (even behind others). crop(width, height) gives (x, y, w, h) in its pixels."""
+        if not shutil.which("screencapture"):
+            raise SafariError("screencapture isn't available")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "shot.png"
+            proc = await asyncio.create_subprocess_exec(
+                "screencapture",
+                "-x",
+                "-o",
+                "-t",
+                "png",
+                "-l",
+                str(window),
+                str(path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err = await asyncio.wait_for(proc.communicate(), 15)
+            if proc.returncode != 0 or not path.exists() or path.stat().st_size == 0:
+                raise SafariError(
+                    "Couldn't capture the Safari window. Allow Screen Recording for the app running "
+                    "safaripilot in System Settings → Privacy & Security → Screen & System Audio Recording. "
+                    + err.decode(errors="replace").strip()
+                )
+            x = y = w = h = 0
+            if crop:
+                pw, ph = png_size(path.read_bytes()[:32])
+                x, y, w, h = (max(0, int(v)) for v in crop(pw, ph))
+                w, h = min(w, pw - x), min(h, ph - y)
+            await _crop(path, x, y, w, h, max_size)
+            return path.read_bytes()
+
+
+CROP_JS = files("safaripilot").joinpath("crop.js")
+
+
+async def _crop(path: Path, x: int, y: int, w: int, h: int, max_size: int) -> None:
+    """Crop to (x, y, w, h) (0 width: whole image) and shrink to max_size, with AppKit."""
+    proc = await asyncio.create_subprocess_exec(
+        OSASCRIPT,
+        "-l",
+        "JavaScript",
+        str(CROP_JS),
+        str(path),
+        str(x),
+        str(y),
+        str(w),
+        str(h),
+        str(max_size),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, err = await asyncio.wait_for(proc.communicate(), 15)
+    if proc.returncode != 0:
+        raise SafariError("Couldn't crop the screenshot: " + err.decode(errors="replace").strip())
+
+
+def png_size(data: bytes) -> tuple[int, int]:
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def running() -> bool:
+    return os.system("pgrep -xq Safari") == 0
