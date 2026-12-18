@@ -281,31 +281,151 @@ async def test_screenshot_reports_viewport_and_scale(browser, site, tmp_path, mo
     assert f"1 image pixel = {1200 / w:.3f} CSS pixels" in note
 
 
-async def test_screenshot_ref_inside_frames(browser, site, tmp_path, monkeypatch):
-    safety.set_config_value("allowlist", ["localhost", "127.0.0.1"])
-    seen = await fake_capture(browser, tmp_path, monkeypatch)
-    out = await server.new_tab(f"{site}/frames.html")
-    want = await js(
-        "const f = document.getElementById('same'), r = f.getBoundingClientRect();"
-        "const b = f.contentDocument.querySelector('button').getBoundingClientRect();"
-        "return [r.left + f.clientLeft + b.left, r.top + f.clientTop + b.top]"
+def png_pixels(data: bytes) -> tuple[int, int, int, list[bytearray]]:
+    """(width, height, bytes per pixel, rows) of a non-interlaced 8-bit RGB or RGBA PNG."""
+    import struct
+    import zlib
+
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, idat = 8, b""
+    while pos < len(data):
+        n, kind = struct.unpack(">I4s", data[pos : pos + 8])
+        chunk = data[pos + 8 : pos + 8 + n]
+        if kind == b"IHDR":
+            w, h, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", chunk)
+            assert depth == 8 and interlace == 0
+            bpp = {2: 3, 6: 4}[color]
+        elif kind == b"IDAT":
+            idat += chunk
+        pos += 12 + n
+    raw, stride, rows = zlib.decompress(idat), w * bpp, []
+    prev = bytearray(stride)
+    for y in range(h):
+        f, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b, c = prev[i], (prev[i - bpp] if i >= bpp else 0)
+            if f == 1:
+                line[i] = (line[i] + a) & 255
+            elif f == 2:
+                line[i] = (line[i] + b) & 255
+            elif f == 3:
+                line[i] = (line[i] + (a + b) // 2) & 255
+            elif f == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(line)
+        prev = line
+    return w, h, bpp, rows
+
+
+def with_toolbar(data: bytes, rows: int) -> bytes:
+    """The PNG with rows of transparent black added on top, without decoding it: rows of zeros are what
+    PNG's filters take as the row above the first, so the old rows still decode the same."""
+    import struct
+    import zlib
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    pos, idat, ihdr = 8, b"", b""
+    while pos < len(data):
+        n, kind = struct.unpack(">I4s", data[pos : pos + 8])
+        if kind == b"IHDR":
+            ihdr = data[pos + 8 : pos + 8 + n]
+        elif kind == b"IDAT":
+            idat += data[pos + 8 : pos + 8 + n]
+        pos += 12 + n
+    w, h = struct.unpack(">II", ihdr[:8])
+    bpp = {2: 3, 6: 4}[ihdr[9]]
+    raw = bytes(rows * (w * bpp + 1)) + zlib.decompress(idat)
+    head = struct.pack(">II", w, h + rows) + ihdr[8:]
+    return data[:8] + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b"")
+
+
+PINK = (255, 0, 170)
+TOOLBAR = 70  # CSS pixels of Safari's toolbar above the page
+
+
+async def window_capture(browser, tmp_path, monkeypatch):
+    """Make screencapture return what it does for a Safari window: a toolbar strip above the page. The
+    page is the harness's real snapshot, taken when screencapture would run; the rest of the pipeline (crop
+    box, AppKit crop) is the real one. The harness's window reports outerWidth 0, so give the page a
+    window size like Safari's."""
+    await js(
+        f"for (const [k, v] of [['outerWidth', innerWidth], ['outerHeight', innerHeight + {TOOLBAR}]])"
+        " Object.defineProperty(window, k, {get: () => v, configurable: true})"
     )
-    note, _ = await server.screenshot(ref=ref(out, r'button "Add an action"'))
-    assert f"top-left is at ({round(want[0], 1):g}, {round(want[1], 1):g})" in note
-    # Another site's frame, through the relay: the frame's offset is added.
+    window_png = tmp_path / "window.png"
+    fake = tmp_path / "screencapture"
+    fake.write_text(f'#!/bin/sh\nfor last; do :; done\ncp "{window_png}" "$last"\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(safari, "SCREENCAPTURE", str(fake))
+    real = server.S.safari.screenshot
+
+    async def shot(window, crop, max_size):
+        snap = tmp_path / "snap.png"
+        size = await browser.call(op="snapshot", tab=browser.current, path=str(snap))
+        window_png.write_bytes(with_toolbar(snap.read_bytes(), round(TOOLBAR * size["width"] / 1200)))
+        return await real(window, crop, max_size)
+
+    monkeypatch.setattr(server.S.safari, "screenshot", shot)
+    return float(await js("devicePixelRatio"))  # image pixels per CSS pixel
+
+
+def all_pink(data: bytes, css_w: int, css_h: int, scale: float):
+    """The cropped image is exactly the pink box: the right size, and pink from edge to edge."""
+    w, h, bpp, rows = png_pixels(data)
+    assert abs(w - css_w * scale) <= 2 and abs(h - css_h * scale) <= 2, (w, h)
+    off = [
+        (x, y)
+        for y in range(1, h - 1)
+        for x in range(1, w - 1)
+        if any(abs(rows[y][x * bpp + i] - PINK[i]) > 8 for i in range(3))
+    ]
+    assert not off, f"{len(off)} of {w * h} pixels aren't the element's, first at {off[0]}"
+
+
+async def test_screenshot_ref_inside_frames(browser, site, tmp_path, monkeypatch):
+    """The crop is the element itself (checked by colour), on the page and in both kinds of frames."""
+    safety.set_config_value("allowlist", ["localhost", "127.0.0.1"])
+    out = await server.new_tab(f"{site}/frames.html")
+
+    def paint(el, height=60):
+        return (
+            f"Object.assign({el}.style, {{background: 'rgb(255,0,170)', color: 'rgb(255,0,170)', border: '0',"
+            f" borderRadius: '0', width: '160px', height: '{height}px', padding: '0', boxShadow: 'none'}}); 1"
+        )
+
+    await js(paint("document.querySelector('h1')", 40))  # 40px: clear of the frames, 60px down
+    await server.run_js(paint("document.querySelector('button')"), frame="f1")
     res = await browser.call(
         op="frame_js", tab=browser.current, url="xframe", code=safari.PAGE_JS + '("state",{},"test")'
     )
     assert res["results"]
-    out = await server.read_page()
-    note, _ = await server.screenshot(ref=ref(out, r'button "Sign in"'))
-    frame = await js(
-        "const f = document.getElementById('other'); const r = f.getBoundingClientRect();"
-        "return [r.left + f.clientLeft, r.top + f.clientTop]"
+    res = await browser.call(
+        op="frame_js", tab=browser.current, url="xframe", code=paint("document.getElementById('sign')")
     )
-    x0 = float(re.search(r"top-left is at \(([\d.]+),", note).group(1))
-    assert frame[0] + 20 <= x0 <= frame[0] + 21  # 20px body padding inside the frame
-    assert seen["box"][2] > 0
+    assert res["results"]
+    out = await server.read_page()
+    scale = await window_capture(browser, tmp_path, monkeypatch)
+
+    heading = re.search(r"\[(r\d+)\]", await server.run_js("document.querySelector('h1')")).group(1)
+    for target, height in (
+        (heading, 40),
+        (ref(out, r'button "Add an action"'), 60),
+        (ref(out, r'button "Sign in"'), 60),
+    ):
+        note, img = await server.screenshot(ref=target)
+        all_pink(img.data, 160, height, scale)
+        assert "top-left is at" in note
+
+    # The whole page: the toolbar is cut off, the page's top-left pixel is the heading's margin (white).
+    _, img = await server.screenshot()
+    w, h, bpp, rows = png_pixels(img.data)
+    assert abs(w / h - 1200 / 800) < 0.01
+    assert tuple(rows[0][:3]) == (255, 255, 255)  # not the toolbar's black
 
 
 async def test_screenshot_permission_errors_name_the_app(browser, site, monkeypatch, tmp_path):
