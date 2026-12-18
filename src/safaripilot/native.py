@@ -97,10 +97,22 @@ function run(argv) {
 }
 """
 
-# Can this process (well, its responsible app) capture other apps' windows? Doesn't prompt.
+# Can this process (well, its responsible app) capture other apps' windows? Doesn't prompt. JXA's
+# bridge doesn't know CGPreflightScreenCaptureAccess (it's newer than its metadata), so bind it by hand.
 PREFLIGHT_JS = r"""
 ObjC.import("CoreGraphics");
+ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]);
 function run() { return $.CGPreflightScreenCaptureAccess() ? "yes" : "no"; }
+"""
+
+# Both permissions at once, for `safaripilot doctor`. Neither call prompts.
+PERMISSIONS_JS = r"""
+ObjC.import("CoreGraphics");
+ObjC.import("ApplicationServices");
+ObjC.bindFunction("CGPreflightScreenCaptureAccess", ["bool", []]);
+function run() {
+  return JSON.stringify({screen: !!$.CGPreflightScreenCaptureAccess(), accessibility: !!$.AXIsProcessTrusted()});
+}
 """
 
 
@@ -143,6 +155,26 @@ class Native:
             return (await self._run(["-l", "JavaScript", "-e", PREFLIGHT_JS])) == "yes"
         except NativeError:
             return True  # can't tell; let the capture itself say
+
+
+def check_permissions(run=None) -> dict | None:
+    """{"screen": bool, "accessibility": bool} for the app this process runs under, or None if osascript
+    couldn't tell. run(args) -> stdout replaces osascript (tests)."""
+    if run is None:
+
+        def run(args):
+            p = subprocess.run([OSASCRIPT, *args], capture_output=True, text=True, timeout=10)
+            if p.returncode != 0:
+                raise NativeError(p.stderr.strip())
+            return p.stdout
+
+    try:
+        d = json.loads(run(["-l", "JavaScript", "-e", PERMISSIONS_JS]))
+    except (OSError, ValueError, subprocess.SubprocessError, NativeError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    return {"screen": bool(d.get("screen")), "accessibility": bool(d.get("accessibility"))}
 
 
 # ---------- who needs the permission ----------

@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
+from .native import blame, check_permissions
 from .safari import AUTOMATION_HELP, ENABLE_JS_HELP, Safari, SafariError, running
 from .safety import (
     CONFIG_PATH,
@@ -70,6 +71,27 @@ def check_js() -> tuple[bool, str]:
     return out.strip() == "2", "Safari runs scripts from safaripilot." if out.strip() == "2" else f"odd answer: {out}"
 
 
+def permission_rows(perms: dict | None, b) -> list[tuple[str, bool, str]]:
+    """doctor's Screen Recording and Accessibility rows. macOS grants them to the app that started
+    safaripilot (b.app), not to Python, so the rows name that app. Neither is required."""
+    if perms is None:
+        return [("permissions", True, "couldn't check Screen Recording and Accessibility")]
+    who = f"{b.app_name} ({b.app})" if b.app else "the app you run safaripilot from (your terminal, or Claude)"
+    note = f" for {who}; Claude Desktop and each terminal app have their own switch"
+    rows = []
+    for key, label, pane, use in (
+        ("screen", "Screen Recording", "Screen & System Audio Recording", "screenshots"),
+        ("accessibility", "Accessibility", "Accessibility", "paste, native keys and native clicks"),
+    ):
+        if perms.get(key):
+            rows.append((label, True, "on" + note))
+        else:
+            rows.append(
+                (label, False, f"off{note}. Without it {use} won't work: System Settings → Privacy & Security → {pane}")
+            )
+    return rows
+
+
 def doctor(as_json: bool = False) -> int:
     results: list[tuple[str, bool, str]] = []
     results.append(
@@ -92,6 +114,8 @@ def doctor(as_json: bool = False) -> int:
         results.append(("allowed sites", True, ", ".join(sites) or "none yet"))
         if cfg.read_only:
             results.append(("read-only", True, "on: Claude can look but not act"))
+    if sys.platform == "darwin":
+        results.extend(permission_rows(check_permissions(), blame()))
     code_ok = shutil.which("claude") is not None
     registered = False
     if code_ok:
