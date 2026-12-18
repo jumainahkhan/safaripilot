@@ -915,13 +915,15 @@
 
   // ---------- run_js ----------
   const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
-  const compile = (code) => {
+  // Compiled in win's realm, so a frame's code sees the frame's own globals (location, self, its variables).
+  const compile = (code, win) => {
+    const AF = win === window ? AsyncFn : win.Function("return Object.getPrototypeOf(async function () {}).constructor")();
     try {
-      return new AsyncFn("window", "document", "$ref", "return (" + code + "\n)");
+      return new AF("window", "document", "$ref", "return (" + code + "\n)");
     } catch (e) {
-      if (!(e instanceof SyntaxError)) throw e;
+      if (e.name !== "SyntaxError") throw e;
     }
-    return new AsyncFn("window", "document", "$ref", code);
+    return new AF("window", "document", "$ref", code);
   };
   const serialize = (v, max) => {
     if (v === undefined) return "undefined";
@@ -964,7 +966,7 @@
     let fn = FN;
     if (!fn) {
       try {
-        fn = compile(String(A.code || ""));
+        fn = compile(String(A.code || ""), win);
       } catch (e) {
         throw new Error(`${e.name}: ${e.message}`); // a SyntaxError, or EvalError when the page's CSP forbids eval
       }
@@ -976,7 +978,9 @@
     const max = A.max || 20000;
     let p;
     try {
-      p = Promise.resolve(fn.call(win, win, doc, (r) => byRef(r)));
+      // The extra arguments fill the parameters run_js's inline functions add, so code compiled in the top
+      // page (when a frame forbids eval) still gets the frame's self, globalThis and location.
+      p = Promise.resolve(fn.call(win, win, doc, (r) => byRef(r), win, win, win.location));
     } catch (e) {
       p = Promise.reject(e);
     }
@@ -1131,7 +1135,8 @@
         return { note: submitFrom(el) };
       }
       case "key": {
-        const target = document.activeElement || document.body;
+        // The focused element itself: inside shadow roots and same-origin frames, not their host.
+        const target = deepActive(document) || document.body;
         badge(`Pressing ${A.keys}`);
         const parts = String(A.keys).split("+");
         const k = parts.pop();
@@ -1143,7 +1148,7 @@
           if (target.tagName === "A" || target.tagName === "BUTTON") { target.click(); note = "activated the focused control"; }
           else if (target.form) { target.form.requestSubmit ? target.form.requestSubmit() : target.form.submit(); note = "submitted the form"; }
         } else if (proceed && k === "Tab") {
-          const f = Array.from(document.querySelectorAll("a[href],button,input:not([type=hidden]),select,textarea,[tabindex]:not([tabindex='-1'])"))
+          const f = Array.from(target.getRootNode().querySelectorAll("a[href],button,input:not([type=hidden]),select,textarea,[tabindex]:not([tabindex='-1'])"))
             .filter((e) => !e.disabled && hasBox(e));
           const i = f.indexOf(target);
           const n = f[(i + (mods.shiftKey ? -1 : 1) + f.length) % f.length];
@@ -1151,7 +1156,8 @@
         } else if (proceed && k === " " && target !== document.body && target.click) {
           target.click();
         }
-        return { note, focus: document.activeElement ? describe(document.activeElement) : null };
+        const now = deepActive(document);
+        return { note, focus: now ? describe(now) : null };
       }
       case "scroll":
         return scrollCmd(A);

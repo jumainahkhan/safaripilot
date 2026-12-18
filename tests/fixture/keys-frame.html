@@ -1,0 +1,11 @@
+<!doctype html><html><head><title>Keys frame</title></head><body>
+<input id="q" aria-label="Search">
+<input id="q2" aria-label="Second">
+<p id="log">no keys</p>
+<script>
+  window.frameMark = "inside the frame";
+  document.getElementById("q").addEventListener("keydown", (e) => {
+    document.getElementById("log").textContent = "frame got " + e.key;
+  });
+</script>
+</body></html>

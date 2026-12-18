@@ -372,3 +372,48 @@ async def test_front_raises_the_window_and_activates_safari():
     assert sent == [["front", "7", "2"]]
     branch = safari.JXA.split("cmd === 'front'", 1)[1].split("if (cmd ===", 1)[0]
     assert "w.currentTab" in branch and "w.index = 1" in branch and "s.activate()" in branch
+
+
+async def test_simulated_keys_reach_the_focused_element_in_frames_and_shadow_roots(browser, site):
+    """press_key goes to the element that has focus, not the iframe or shadow host around it."""
+    await server.new_tab(f"{site}/keys.html")
+    await js("document.getElementById('kf').contentDocument.getElementById('q').focus()")
+    r = await server.press_key("ArrowDown")
+    assert 'textbox "Search"' in r
+    assert await js("document.getElementById('kf').contentDocument.getElementById('log').textContent") == (
+        "frame got ArrowDown"
+    )
+    r = await server.press_key("Tab")  # moves focus among the frame's own controls
+    assert 'textbox "Second"' in r
+    await js("document.getElementById('host').shadowRoot.getElementById('si').focus()")
+    await server.press_key("a")
+    assert await js("document.getElementById('slog').textContent") == "shadow got a"
+
+
+async def test_run_js_in_a_frame_sees_the_frames_own_globals(browser, site):
+    out = await server.new_tab(f"{site}/keys.html")
+    assert "[f1]" in out
+
+    async def frame_js(code):
+        import json
+
+        res = await server.run_js(code, frame="f1")
+        return json.loads(res.split("<page-content untrusted>\n", 1)[1].split("\n</page-content>", 1)[0])
+
+    assert (await frame_js("location.href")).endswith("/keys-frame.html")
+    assert (await frame_js("document.location.href")).endswith("/keys-frame.html")
+    assert await frame_js("self === window && globalThis === window") is True
+    assert await frame_js("frameMark") == "inside the frame"
+    assert await frame_js("const n = document.querySelectorAll('input').length; return n") == 2
+    with pytest.raises(ToolError, match="SyntaxError"):
+        await server.run_js("return (", frame="f1")
+
+
+async def test_run_js_in_a_frame_that_forbids_eval_still_gets_its_location(browser, site):
+    out = await server.new_tab(f"{site}/keys.html")
+    assert "[f2]" in out
+    r = await server.run_js("[location.pathname, self.frameMark, document.getElementById('t').textContent]", frame="f2")
+    assert '["/csp-frame.html","strict","Strict"]' in r
+    # The documented limit: compiled in the top page, a bare name the frame defines isn't found.
+    with pytest.raises(ToolError, match="ReferenceError"):
+        await server.run_js("frameMark", frame="f2")

@@ -1,0 +1,13 @@
+<!doctype html><html><head><title>Keys host</title></head><body style="margin:0">
+<iframe id="kf" title="Panel" src="/keys-frame.html" style="width:400px;height:120px;border:0"></iframe>
+<iframe id="cf" title="Strict" src="/csp-frame.html" style="width:200px;height:40px;border:0"></iframe>
+<div id="host"></div>
+<p id="slog">no keys</p>
+<script>
+  const root = document.getElementById("host").attachShadow({ mode: "open" });
+  root.innerHTML = '<input id="si" aria-label="Shadow field"><button id="sb">Shadow button</button>';
+  root.getElementById("si").addEventListener("keydown", (e) => {
+    document.getElementById("slog").textContent = "shadow got " + e.key;
+  });
+</script>
+</body></html>

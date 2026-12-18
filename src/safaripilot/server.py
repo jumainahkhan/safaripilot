@@ -1268,7 +1268,8 @@ async def scroll(
 def _js_fn(code: str, body: bool) -> str:
     expr = code.rstrip().rstrip(";")  # `document.title;` is still an expression
     inner = f"{{\n{code}\n}}" if body else f"{{ return (\n{expr}\n); }}"
-    return f"(async function (window, document, $ref) {inner})"
+    # self, globalThis and location are parameters too, so in a frame they are the frame's (page.js passes them)
+    return f"(async function (window, document, $ref, self, globalThis, location) {inner})"
 
 
 async def _eval_poll(get, timeout: float) -> dict:
@@ -1311,7 +1312,15 @@ async def run_js(
         else:
             args = {"frame": frame, "max": max_chars}
             r = None
-            for body in (False, True):
+            if frame:
+                # Compile it inside the frame, so its bare globals are the frame's. If the frame's page forbids
+                # eval, send it inline like below (window, document, self, globalThis and location still are).
+                try:
+                    r = await S.safari.page(tab.window, tab.index, "eval", {**args, "code": code})
+                except PageError as e:
+                    if "EvalError" not in str(e):
+                        raise
+            for body in (False, True) if r is None else ():
                 try:
                     r = await S.safari.page(tab.window, tab.index, "eval", args, fn=_js_fn(code, body))
                     break
