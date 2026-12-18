@@ -24,3 +24,16 @@ Made for complex web apps (tested against the shapes of Microsoft Power Automate
   reports viewport size, devicePixelRatio, zoom and image-to-CSS scale.
 - **read_page** takes `filter` (`all` / `interactive`), `max_chars` and `include_hidden_layers`.
 - `read_page(ref=…)` on a single control now shows it (it showed nothing).
+- **Scroll containers** (overflow `auto`/`scroll` with more content than fits) are listed as
+  `scrollable "name" [rN]`, with their content below, so `scroll(ref)` can aim at them.
+- **Native input goes to the right window.** `click_at(native=true)`, `press_key(native=true / text)`
+  and `paste` show the tab, raise its window above Safari's others and activate Safari first.
+- **doctor** reports Screen Recording and Accessibility, naming the app macOS asks about.
+- Fixed: `type_at` on a link to a site that isn't allowed followed it; it now refuses before clicking.
+- Fixed: the Screen Recording warning on screenshots never showed (the macOS check wasn't bound in JXA).
+- Fixed: simulated `press_key` went to the iframe or shadow host instead of the focused field inside.
+- Fixed: `run_js(frame=…)` saw the top page's `location`, `self` and globals; it now runs in the frame
+  (where a frame forbids `eval`, `window`, `document`, `self`, `globalThis` and `location` still are the
+  frame's).
+- Fixed: every `read_page` and `find` waited for other sites' frames that never answer. Such a frame is
+  now asked once, then again after the page changes or 30 seconds.

@@ -31,7 +31,8 @@ with `native=true` or `text`, `paste`, `click_at` with `native=true`) needs **Ac
 are in System Settings → Privacy & Security, and both go to the app that started safaripilot
 (Terminal, Claude Desktop, VS Code…), not to Python: when one is missing, the error names that app.
 
-`safaripilot doctor` checks all of this and tells you what to fix.
+`safaripilot doctor` checks all of this, including both permissions for the app that needs them, and
+tells you what to fix.
 
 ## Use it
 
@@ -69,15 +70,19 @@ that Claude clicks and types into. Each action reports what changed, or the new 
   (`read_page(include_hidden_layers=false)` leaves it out). So are open shadow roots, frames, and
   elements that are only clickable by their looks (`cursor: pointer`), as `clickable`.
 - **read_page options.** `filter="interactive"` (controls only), `max_chars`, and `ref` for one section.
+  Boxes that scroll on their own are listed as `scrollable "name" [rN]`, for `scroll(ref)`.
 - **No ref?** `click_at(x, y)`, `type_at(x, y, text)`, and `hover`/`scroll` with `x`, `y` act at a
   point in CSS pixels of the viewport. Every screenshot says how its pixels map to those.
   `click_at(native=true)` uses the real mouse. `click(text="Save")` clicks a control by name.
+  Real mouse, keys and paste first bring the tab's window to the front, since they go to whatever
+  window is frontmost.
 - **Canvases.** `scroll(ref, dy=…)` sends real `wheel` events to the element, which is how flow
   designers and maps pan and zoom (`mode="wheel"` or `"scrollTop"` to pick one way).
 - **Editors.** `paste(text, ref)` pastes through the clipboard and ⌘V (where `type` doesn't work:
   code editors, rich text, expression boxes), then puts your clipboard back. `press_key(text=…)`
   types with real keystrokes.
 - **run_js** runs JavaScript in the page (top-level `await` works) and returns the result as JSON.
+  With `frame="f1"` it runs inside that frame, with the frame's own globals.
   It's an action: read-only mode refuses it, and it only runs on allowed sites.
 
 ## Staying safe
@@ -112,7 +117,8 @@ script inside each page with AppleScript's `do JavaScript`. That has trade-offs:
   top frame only, and the browser keeps that frame's script out of frames from other sites. Frames
   from the same site are read and used like the rest of the page. For another site's frame,
   safaripilot asks over `postMessage` (refs then look like `f2:r14`), but in Safari nothing can put
-  safaripilot's script inside that frame, so it doesn't answer and the outline says so. To act in
+  safaripilot's script inside that frame, so it doesn't answer and the outline says so (it asks again
+  only after the page changes or 30 seconds, so reading the page doesn't keep waiting). To act in
   one, use `click_at`, `type_at` or `press_key` with `native=true` (real mouse and keys), or open the
   frame's address in its own tab. (The relay is tested in the test harness, which can run scripts in
   any frame, the way a browser extension could.)

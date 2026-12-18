@@ -63,9 +63,7 @@ PAUSE_LIMIT = 15 * 60
 SHOT_MAX = 1600
 FRAME_WAIT = 0.6  # how long an outline waits for other sites' frames to answer
 RELAY_WAIT = 3.0  # how long an action inside such a frame waits
-SILENT_RETRY = (
-    30.0  # a frame that didn't answer isn't asked again (or waited for) until the page changes or this passes
-)
+SILENT_RETRY = 30.0  # a frame that didn't answer is asked again after the page changes, or this long
 MUTATING: set[str] = set()
 
 
