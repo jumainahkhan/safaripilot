@@ -331,6 +331,20 @@
     return line + ` [${refOf(el)}]`;
   };
 
+  // A box that scrolls its own content (a list, a panel): it gets a ref, so scroll can aim at it.
+  const SCROLLS = /^(auto|scroll|overlay)$/;
+  const isScroller = (el) => {
+    if (el === el.ownerDocument.documentElement || el === el.ownerDocument.body) return false;
+    const y = el.scrollHeight > el.clientHeight + 1, x = el.scrollWidth > el.clientWidth + 1;
+    if (!x && !y) return false;
+    const cs = styleOf(el);
+    return (y && SCROLLS.test(cs.overflowY)) || (x && SCROLLS.test(cs.overflowX));
+  };
+  const scrollLine = (el) => {
+    const name = el.getAttribute("aria-label") || labelledBy(el) || el.getAttribute("title") || "";
+    return `scrollable${name ? " " + q(clip(name, 60)) : ""} [${refOf(el)}]`;
+  };
+
   // ---------- outline ----------
   // Overlay layers: dialogs, menus, popovers and the portals UI kits append to <body> (Fluent's
   // .ms-Layer and .fui-Portal). They are listed first, under "layers:".
@@ -542,6 +556,11 @@
         }
         emit(depth, `iframe ${title} [${frameIdOf(el)}]:`, "frame");
         walk(d.body, depth + 1, hid);
+        return;
+      }
+      if (!hid && hasBox(el) && isScroller(el)) {
+        emit(depth, scrollLine(el), "control");
+        for (const c of children(el)) walk(c, depth + 1, hid);
         return;
       }
       const role = el.getAttribute("role");

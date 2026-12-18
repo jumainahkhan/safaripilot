@@ -417,3 +417,18 @@ async def test_run_js_in_a_frame_that_forbids_eval_still_gets_its_location(brows
     # The documented limit: compiled in the top page, a bare name the frame defines isn't found.
     with pytest.raises(ToolError, match="ReferenceError"):
         await server.run_js("frameMark", frame="f2")
+
+
+async def test_scroll_containers_get_a_ref(browser, site):
+    out = await server.new_tab(f"{site}/scroll.html")
+    lines = out.splitlines()
+    i = next(n for n, line in enumerate(lines) if re.fullmatch(r'scrollable "Items" \[r\d+\]', line))
+    assert lines[i + 1] == "  text: Item 1" and lines[i + 6] == "  text: Item 6"
+    assert any(re.fullmatch(r"scrollable \[r\d+\]", line) for line in lines)  # the unlabelled strip
+    assert "text: Clipped text" in out and "text: Fits in its box" in out
+    assert out.count("scrollable") == 2  # not overflow:hidden, nor a box whose content fits, nor the page
+    r = await server.scroll(ref=ref(out, r'scrollable "Items"'), dy=60)
+    assert "Items" in r
+    assert await js("document.getElementById('list').scrollTop") == 60
+    assert await js("scrollY") == 0
+    assert re.search(r'scrollable "Items" \[r\d+\]', await server.read_page(filter="interactive"))
