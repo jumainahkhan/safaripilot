@@ -39,7 +39,8 @@ async def test_layers_come_first_and_aria_hidden_app_is_listed(browser, site):
     # The app behind the modal is aria-hidden, but on screen: it's listed, with refs.
     assert re.search(r'^    button "\+ New step" \[r\d+\]$', out, re.M)
     # Not listed: opacity 0, display:none layers, empty layers, icon-font glyphs.
-    assert "Invisible button" not in out
+    assert "Invisible button" not in out and "Invisible text" not in out
+    assert "Visible again" in out and "Parked slide" not in out
     assert "Ghost" not in out and "Hidden dialog" not in out
     assert "" not in out
     assert out.count("layer") == 1  # only "layers:"; no header for the empty .ms-Layer

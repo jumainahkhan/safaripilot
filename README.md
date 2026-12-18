@@ -26,8 +26,10 @@ afterwards.
 2. Safari → Settings → Developer: turn on **Allow JavaScript from Apple Events**.
 
 The first time Claude acts, macOS asks whether your terminal (or Claude) may control Safari. Click
-**Allow**. Screenshots also need **Screen & System Audio Recording**, and `press_key` with
-`native=true` needs **Accessibility**. Both are in System Settings → Privacy & Security.
+**Allow**. Screenshots also need **Screen & System Audio Recording**, and real input (`press_key`
+with `native=true` or `text`, `paste`, `click_at` with `native=true`) needs **Accessibility**. Both
+are in System Settings → Privacy & Security, and both go to the app that started safaripilot
+(Terminal, Claude Desktop, VS Code…), not to Python: when one is missing, the error names that app.
 
 `safaripilot doctor` checks all of this and tells you what to fix.
 
@@ -53,11 +55,30 @@ Just ask Claude: *"open news.ycombinator.com in Safari and summarise the top 5 p
 |---|---|
 | Tabs | `list_tabs`, `new_tab`, `switch_tab`, `close_tab` |
 | Browse | `navigate`, `history` (back, forward, reload), `read_page`, `find`, `get_text`, `scroll`, `wait_for`, `screenshot` |
-| Act | `click` (and double or right click), `type`, `select`, `fill_form`, `hover`, `press_key`, `handle_dialog` |
+| Act | `click` (and double or right click), `type`, `select`, `fill_form`, `hover`, `press_key`, `handle_dialog`, `paste` |
+| By position | `click_at`, `type_at`, and `hover` / `scroll` / `click` with `x`, `y` |
+| Script | `run_js` |
 | Debug | `read_console`, `read_network` |
 
 Pages come back as an outline of headings, text and controls with refs (`button "Order" [r12]`)
 that Claude clicks and types into. Each action reports what changed, or the new page if one loaded.
+
+- **Layers first.** Open dialogs, menus, side panels and popovers (including the portals UI kits
+  like Fluent UI append to `<body>`) are listed first, under `layers:`, then the rest under `page:`.
+  Content a modal marks `aria-hidden` but that's still on screen is listed too
+  (`read_page(include_hidden_layers=false)` leaves it out). So are open shadow roots, frames, and
+  elements that are only clickable by their looks (`cursor: pointer`), as `clickable`.
+- **read_page options.** `filter="interactive"` (controls only), `max_chars`, and `ref` for one section.
+- **No ref?** `click_at(x, y)`, `type_at(x, y, text)`, and `hover`/`scroll` with `x`, `y` act at a
+  point in CSS pixels of the viewport. Every screenshot says how its pixels map to those.
+  `click_at(native=true)` uses the real mouse. `click(text="Save")` clicks a control by name.
+- **Canvases.** `scroll(ref, dy=…)` sends real `wheel` events to the element, which is how flow
+  designers and maps pan and zoom (`mode="wheel"` or `"scrollTop"` to pick one way).
+- **Editors.** `paste(text, ref)` pastes through the clipboard and ⌘V (where `type` doesn't work:
+  code editors, rich text, expression boxes), then puts your clipboard back. `press_key(text=…)`
+  types with real keystrokes.
+- **run_js** runs JavaScript in the page (top-level `await` works) and returns the result as JSON.
+  It's an action: read-only mode refuses it, and it only runs on allowed sites.
 
 ## Staying safe
 
@@ -87,8 +108,14 @@ script inside each page with AppleScript's `do JavaScript`. That has trade-offs:
 - **Clicks and typing are simulated inside the page.** They work on almost every site, including
   React and other framework forms, but a page can tell they aren't real (`isTrusted` is false). If
   a site ignores them, Claude can use `press_key` with `native=true`, which sends real keystrokes.
-- **Only same-site frames.** Claude can read and act inside frames from the same site, not inside
-  another site's frame (embedded payment forms, for example).
+- **Another site's frames are off limits to page scripts.** Safari runs `do JavaScript` in a tab's
+  top frame only, and the browser keeps that frame's script out of frames from other sites. Frames
+  from the same site are read and used like the rest of the page. For another site's frame,
+  safaripilot asks over `postMessage` (refs then look like `f2:r14`), but in Safari nothing can put
+  safaripilot's script inside that frame, so it doesn't answer and the outline says so. To act in
+  one, use `click_at`, `type_at` or `press_key` with `native=true` (real mouse and keys), or open the
+  frame's address in its own tab. (The relay is tested in the test harness, which can run scripts in
+  any frame, the way a browser extension could.)
 - **The page can see safaripilot's script.** It runs in the page's own world, so a hostile page
   could interfere with it. That's another reason to allow only sites you trust.
 - **Network info is limited** to what the page itself can see (URLs, timing, sizes, and status

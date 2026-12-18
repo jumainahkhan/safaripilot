@@ -805,7 +805,7 @@ async def _element_rect(tab: Tab, ref: str) -> dict:
     return r
 
 
-def _shot_note(tab: Tab, r: dict, box: tuple[int, int, int, int], w: int, h: int, ref: str | None) -> str:
+def _shot_note(tab: Tab, r: dict, w: int, h: int, ref: str | None) -> str:
     """How the image's pixels map to CSS pixels of the viewport (what click_at and friends take)."""
     css_w = r["w"] if ref else r["innerW"]
     scale = css_w / max(1, w)
@@ -835,17 +835,13 @@ async def screenshot(ref: str | None = None, tab_id: str | None = None, max_size
     await asyncio.sleep(0.4)
     r = await (_element_rect(tab, ref) if ref else page(tab, "rect", {}))
     await asyncio.sleep(0.15)
-    box: tuple[int, int, int, int] = (0, 0, 0, 0)
-
     def crop(png_w: int, png_h: int):
-        nonlocal box
-        box = crop_box(r, png_w, png_h, bool(ref))
-        return box
+        return crop_box(r, png_w, png_h, bool(ref))
 
     data = await S.safari.screenshot(tab.window, crop, max(200, min(max_size, 2400)))
     w, h = png_size(data)
     await page(tab, "badge", {"text": "Took a screenshot"})
-    return [_shot_note(tab, r, box, w, h, ref), Image(data=data, format="png")]
+    return [_shot_note(tab, r, w, h, ref), Image(data=data, format="png")]
 
 
 @tool()
@@ -1260,7 +1256,8 @@ async def scroll(
 
 
 def _js_fn(code: str, body: bool) -> str:
-    inner = f"{{\n{code}\n}}" if body else f"{{ return (\n{code}\n); }}"
+    expr = code.rstrip().rstrip(";")  # `document.title;` is still an expression
+    inner = f"{{\n{code}\n}}" if body else f"{{ return (\n{expr}\n); }}"
     return f"(async function (window, document, $ref) {inner})"
 
 

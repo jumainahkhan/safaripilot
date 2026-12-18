@@ -149,6 +149,7 @@ async def test_window_scroll_is_unchanged(browser, site):
 async def test_run_js_expressions_bodies_and_await(browser, site):
     await server.new_tab(f"{site}/index.html")
     assert await js("document.title") == "Fixture shop"
+    assert await js("document.title;  ") == "Fixture shop"
     assert await js("const a = 2; return a * 21") == 42
     assert await js("await new Promise((r) => setTimeout(() => r({ok: [1, 2]}), 200))") == {"ok": [1, 2]}
     assert "undefined" in await server.run_js("void 0")

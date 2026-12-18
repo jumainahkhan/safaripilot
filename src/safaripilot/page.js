@@ -359,6 +359,11 @@
   const popoverOpen = (el) => {
     try { return el.matches(":popover-open"); } catch (e) { return true; }
   };
+  // Not parked off the page (hidden carousel slides, "left: -9999px" tricks).
+  const onPage = (el) => {
+    const r = el.getBoundingClientRect(), v = el.ownerDocument.defaultView;
+    return r.right + v.scrollX > 0 && r.bottom + v.scrollY > 0;
+  };
   const visibleContent = (el) => {
     if (!(el.innerText || "").trim() && !el.querySelector(INTERACTIVE)) return false;
     if (hasBox(el)) return true;
@@ -492,11 +497,19 @@
         if (!showHidden) return;
         hid = true;
       }
-      if (!rendered(el) && styleOf(el).display !== "contents") return;
+      if (!rendered(el)) {
+        const cs = styleOf(el);
+        if (cs.display === "none") return;
+        if (cs.display !== "contents") {
+          // visibility:hidden hides the element, but a child can be visibility:visible again.
+          if (cs.visibility !== "visible") for (const c of children(el)) walk(c, depth, hid);
+          return;
+        }
+      }
       if (hid && styleOf(el).opacity === "0") return;
       const t = el.tagName;
       if (interactive.has(el)) {
-        const box = hasBox(el);
+        const box = hasBox(el) && (!hid || onPage(el));
         if (!box && (hid || !(t === "INPUT" && (el.type === "checkbox" || el.type === "radio")))) {
           if (!hasInner.has(el)) return;
         }
