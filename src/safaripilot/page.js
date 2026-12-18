@@ -1001,7 +1001,9 @@
   // which can evaluate in any frame), it answers requests the top frame posts to it: page.js in the
   // top frame sends {cmd, args} with postMessage and keeps the answer, which Python then collects.
   // The frame only takes requests from its parent or the top window that carry this session's token,
-  // and the top only accepts answers from the frame window it asked.
+  // and the top only accepts answers from the frame window it asked. The token isn't a secret from the
+  // top page (refs carry it): this keeps stray messages out, and Python only relays to frames on
+  // allowed sites.
   const installRelay = () => {
     if (store.relay) return;
     store.relay = true;
@@ -1025,7 +1027,7 @@
         const p = store.pending[d.id];
         if (!p || e.source !== p.win) return;
         delete store.pending[d.id];
-        store.results[d.id] = { res: String(d.res), url: String(d.url || "") };
+        store.results[d.id] = { res: String(d.res), url: String(d.url || ""), t: Date.now() };
       }
     });
   };
@@ -1208,7 +1210,9 @@
         const win = fe.contentWindow;
         if (!win) throw new Error(`frame ${A.frame} has no document`);
         const id = "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-        for (const [k, v] of Object.entries(store.pending)) if (Date.now() - v.t > 60000) delete store.pending[k];
+        for (const box of [store.pending, store.results]) {
+          for (const [k, v] of Object.entries(box)) if (Date.now() - v.t > 60000) delete box[k]; // never collected
+        }
         store.pending[id] = { win, t: Date.now() };
         win.postMessage({ sp: "safaripilot", kind: "req", id, token: TOKEN, cmd: A.cmd, args: A.args || {} }, A.origin);
         return { id };
@@ -1217,7 +1221,7 @@
         const out = {};
         for (const id of A.ids || []) {
           if (store.results[id]) {
-            out[id] = store.results[id];
+            out[id] = { res: store.results[id].res, url: store.results[id].url };
             delete store.results[id];
           }
         }

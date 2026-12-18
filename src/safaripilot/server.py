@@ -470,7 +470,7 @@ async def _diff(tab: Tab) -> str:
     if before is None:
         return untrusted("\n".join(after[:DIFF_LINES]))
     old = set(x.strip() for x in before)
-    added = [x for x in after if x.strip() not in old]
+    added = [x for x in after if x.strip() not in old and x != "page:"]
     gone = len(set(x.strip() for x in before) - set(x.strip() for x in after))
     if not added and not gone:
         return "Nothing on the page changed visibly."
@@ -829,19 +829,28 @@ async def screenshot(ref: str | None = None, tab_id: str | None = None, max_size
     """A PNG of the tab's page, or of one element by ref (frames too). Makes the tab visible in its window
     first. Says the viewport size and how image pixels map to the CSS pixels click_at takes."""
     tab = await resolve(tab_id)
-    if not await S.native.can_capture_screen():
-        raise SafariError(screen_recording_help(blame(), "Screen Recording is off"))
+    # macOS's own answer. Not trusted alone (a wrong "no" mustn't block a capture that works): it only
+    # adds a warning, and screencapture failing gives the real error.
+    allowed_to_capture = await S.native.can_capture_screen()
     await S.safari.show(tab.window, tab.index)
     await asyncio.sleep(0.4)
     r = await (_element_rect(tab, ref) if ref else page(tab, "rect", {}))
     await asyncio.sleep(0.15)
+
     def crop(png_w: int, png_h: int):
         return crop_box(r, png_w, png_h, bool(ref))
 
     data = await S.safari.screenshot(tab.window, crop, max(200, min(max_size, 2400)))
     w, h = png_size(data)
     await page(tab, "badge", {"text": "Took a screenshot"})
-    return [_shot_note(tab, r, w, h, ref), Image(data=data, format="png")]
+    note = _shot_note(tab, r, w, h, ref)
+    if not allowed_to_capture:
+        b = blame()
+        note += (
+            f" Warning: macOS says Screen Recording is off for {b.app_name or 'the app running safaripilot'}, "
+            "so this image may show only the desktop. " + screen_recording_help(b)
+        )
+    return [note, Image(data=data, format="png")]
 
 
 @tool()
@@ -1134,7 +1143,7 @@ def _typing_script(text: str) -> str:
     """AppleScript that types text with real keystrokes, one character at a time."""
     lines = ['tell application "Safari" to activate', "delay 0.2", 'tell application "System Events"']
     for ch in text:
-        if ch == "\n":
+        if ch in "\r\n":
             lines.append("  key code 36")
         elif ch == "\t":
             lines.append("  key code 48")
@@ -1151,7 +1160,7 @@ async def press_key(keys: str = "", native: bool = False, tab_id: str | None = N
     Meta+a. native=true sends a real keystroke instead (brings Safari to the front and needs the
     Accessibility permission); use it when a site ignores simulated keys. text types characters with real
     keystrokes into whatever has focus (type-ahead in lists and menus, editors, other sites' frames); it
-    needs Accessibility too. With both, keys is pressed first."""
+    needs Accessibility too. With both, keys is pressed first, also as a real keystroke."""
     if not keys and not text:
         raise ValueError("Pass keys (like Enter or Shift+Tab), text, or both.")
     tab = await resolve(tab_id, act=True)

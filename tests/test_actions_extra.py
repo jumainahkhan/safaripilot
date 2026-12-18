@@ -1,6 +1,7 @@
 """Coordinate actions, wheel scrolling, run_js, paste, native keys and screenshots, against the harness."""
 
 import re
+import sys
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -307,18 +308,21 @@ async def test_screenshot_ref_inside_frames(browser, site, tmp_path, monkeypatch
     assert seen["box"][2] > 0
 
 
-async def test_screenshot_permission_errors_name_the_app(browser, site, monkeypatch):
+async def test_screenshot_permission_errors_name_the_app(browser, site, monkeypatch, tmp_path):
     await server.new_tab(f"{site}/index.html")
     chain = ["/opt/homebrew/bin/python3.12", "/bin/zsh", "/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"]
     monkeypatch.setattr(native, "process_chain", lambda pid=None, table=None: chain)
-    browser.native.capture_ok = False
+    # screencapture fails (here /usr/bin/false stands in for it, so no real capture is attempted).
+    monkeypatch.setattr(safari, "SCREENCAPTURE", "/usr/bin/false")
     with pytest.raises(ToolError) as e:
         await server.screenshot()
     msg = str(e.value)
     assert "Terminal (/Applications/Utilities/Terminal.app)" in msg
     assert "/usr/sbin/screencapture" in msg and "Screen & System Audio Recording" in msg
-    # And when screencapture itself fails.
-    browser.native.capture_ok = True
-    monkeypatch.setattr(safari, "SCREENCAPTURE", "/usr/bin/false")
-    with pytest.raises(ToolError, match=r"Terminal \(/Applications/Utilities/Terminal.app\)"):
-        await server.screenshot()
+    assert sys.executable in msg  # the Python that starts the capture
+    # macOS says it's off but the capture works anyway: the image comes back, with a warning.
+    await fake_capture(browser, tmp_path, monkeypatch)
+    browser.native.capture_ok = False
+    note, img = await server.screenshot()
+    assert img.data[:4] == b"\x89PNG"
+    assert "Warning: macOS says Screen Recording is off for Terminal" in note
