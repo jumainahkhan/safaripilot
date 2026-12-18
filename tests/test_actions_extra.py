@@ -42,7 +42,7 @@ async def test_click_at_canvas_pixel(browser, site):
     await server.new_tab(f"{site}/canvas.html")
     b = await box("#paint")
     r = await server.click_at(b["x"] + 50, b["y"] + 20)
-    assert "canvas click 50,20" in r
+    assert "canvas click 50,20" in r and 'canvas ""' in r
     r = await server.click(x=b["x"] + 7, y=b["y"] + 9)  # click's own fallback
     assert "canvas click 7,9" in r
 

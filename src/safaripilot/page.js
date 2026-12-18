@@ -235,6 +235,7 @@
     if (t === "INPUT") return INPUT_ROLES[(el.type || "text").toLowerCase()] || "textbox";
     if (/^H[1-6]$/.test(t)) return "heading";
     if (el.isContentEditable) return "textbox";
+    if (t === "CANVAS" || t === "VIDEO") return t.toLowerCase();
     return "clickable";
   };
   const textOf = (el) => clip(el.innerText ?? el.textContent, 120);
