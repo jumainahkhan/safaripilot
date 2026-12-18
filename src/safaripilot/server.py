@@ -63,6 +63,9 @@ PAUSE_LIMIT = 15 * 60
 SHOT_MAX = 1600
 FRAME_WAIT = 0.6  # how long an outline waits for other sites' frames to answer
 RELAY_WAIT = 3.0  # how long an action inside such a frame waits
+SILENT_RETRY = (
+    30.0  # a frame that didn't answer isn't asked again (or waited for) until the page changes or this passes
+)
 MUTATING: set[str] = set()
 
 
@@ -70,7 +73,8 @@ class Session:
     def __init__(self, safari: Safari | None = None, native: Native | None = None):
         self.safari = safari or Safari()
         self.native = native or Native()
-        self.silent: set[tuple[str, str]] = set()  # (tab id, frame src) of frames that never answered
+        # Other sites' frames that didn't answer: (tab id, frame src) -> (the tab's URL then, when).
+        self.silent: dict[tuple[str, str], tuple[str, float]] = {}
         self.current: str | None = None
         self.known: dict[str, str] = {}  # tab id -> last URL we saw there
         self.outlines: dict[str, list[str]] = {}  # tab id -> last outline lines, for diffs
@@ -322,7 +326,7 @@ async def relay(tab: Tab, frame: str, cmd: str, args: dict, timeout: float = REL
     got = (await _relay_collect(tab, [mid], timeout)).get(mid)
     if not got:
         raise SafariError(_no_answer(frame, info.get("src") or ""))
-    S.silent.discard((tab.id, info.get("src") or ""))  # it answers now: list it in outlines again
+    S.silent.pop((tab.id, info.get("src") or ""), None)  # it answers now: list it in outlines again
     return _relay_parse(frame, got)
 
 
@@ -335,6 +339,20 @@ def _prefix_refs(lines: list[str], frame: str) -> list[str]:
 
 
 FRAME_LINE = re.compile(r"^(\s*)(.*) \[(f\d+)\] \(another site's frame\)$")
+
+
+def _skip_silent(tab: Tab, src: str, url: str, retry: bool) -> bool:
+    """Whether to leave out a frame that didn't answer before: Safari's own frames never do, and asking
+    costs FRAME_WAIT on every read. Ask again once the page has changed, SILENT_RETRY later (it may have
+    been loading), or when its agent says hello (page.js marks the frame live). retry=False (diffs after
+    actions) only asks again in that last case."""
+    seen = S.silent.get((tab.id, src))
+    if seen is None:
+        return False
+    if not retry:
+        return True
+    then_url, when = seen
+    return then_url == url and time.monotonic() - when < SILENT_RETRY
 
 
 async def outline_data(
@@ -359,13 +377,17 @@ async def outline_data(
     notes: dict[str, str] = {}
     sent: dict[str, str] = {}
     srcs = {f["id"]: f.get("src") or "" for f in frames}
+    live = {f["id"] for f in frames if f.get("live")}
     for fid, src in srcs.items():
         if not _origin(src):
             notes[fid] = "another site's frame, no web address"
         elif not allowed(cfg, src):
             notes[fid] = f"another site's frame on {domain_of(src)}, which isn't allowed"
-        elif not retry_silent and (tab.id, src) in S.silent:
-            notes[fid] = f"another site's frame on {domain_of(src)}; Safari can't run scripts in it"
+        elif fid not in live and _skip_silent(tab, src, o.get("url") or "", retry_silent):
+            notes[fid] = (
+                f"another site's frame on {domain_of(src)}: Safari can't run scripts in it. Act in it with "
+                "click_at/type_at/press_key native=true, or open it with new_tab"
+            )
         else:
             try:
                 sent[fid] = (await _relay_send(tab, fid, "outline", {**args, "ref": None, "max": limit}))[0]
@@ -377,13 +399,13 @@ async def outline_data(
     for fid, mid in sent.items():
         g = got.get(mid) if mid else None
         if not g:
-            S.silent.add((tab.id, srcs[fid]))
+            S.silent[(tab.id, srcs[fid])] = (o.get("url") or "", time.monotonic())
             notes[fid] = (
                 f"another site's frame on {domain_of(srcs[fid])}: Safari can't run scripts in it. Act in it with "
                 "click_at/type_at/press_key native=true, or open it with new_tab"
             )
             continue
-        S.silent.discard((tab.id, srcs[fid]))
+        S.silent.pop((tab.id, srcs[fid]), None)
         try:
             r = _relay_parse(fid, g)
         except (Blocked, PageError, SafariError) as e:

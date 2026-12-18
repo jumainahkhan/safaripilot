@@ -233,3 +233,52 @@ async def test_run_js_in_frames(browser, site):
     assert "42" in await server.run_js("await new Promise(r => setTimeout(() => r(42), 50))", frame="f2")
     with pytest.raises(ToolError, match="frame id"):
         await server.run_js("1", frame="top")
+
+
+async def test_a_silent_frame_isnt_waited_for_on_every_read(browser, site, monkeypatch):
+    """Safari never answers in other sites' frames: read_page and find wait for one once, not every call.
+    They ask again after the page changes, after a while, or when the frame's agent says hello."""
+    safety.set_config_value("allowlist", ["localhost", "127.0.0.1"])
+    asked = []
+    real = server._relay_send
+
+    async def counting(tab, fid, cmd, args):
+        asked.append(fid)
+        return await real(tab, fid, cmd, args)
+
+    monkeypatch.setattr(server, "_relay_send", counting)
+    out = await server.new_tab(f"{site}/frames.html")
+    assert asked == ["f2"] and "Safari can't run scripts in it" in out
+    assert "Safari can't run scripts in it" in await server.read_page()
+    assert 'heading2 "Designer"' in await server.find("Designer")
+    assert "Safari can't run scripts in it" in await server.read_page()
+    assert asked == ["f2"]  # not asked (or waited for) again
+
+    # After a while it's asked again.
+    key = next(iter(server.S.silent))
+    url, when = server.S.silent[key]
+    server.S.silent[key] = (url, when - server.SILENT_RETRY - 1)
+    await server.read_page()
+    assert asked == ["f2", "f2"]
+    await server.read_page()
+    assert asked == ["f2", "f2"]
+
+    # And once its agent starts, at once: it says hello, and the outline lists its content.
+    await install_agent(browser)
+    out = await server.read_page()
+    assert asked == ["f2", "f2", "f2"] and re.search(r'button "Sign in" \[f2:r\d+\]', out)
+
+
+async def test_a_silent_frame_is_asked_again_after_navigating(browser, site, monkeypatch):
+    safety.set_config_value("allowlist", ["localhost", "127.0.0.1"])
+    asked = []
+    real = server._relay_send
+
+    async def counting(tab, fid, cmd, args):
+        asked.append(fid)
+        return await real(tab, fid, cmd, args)
+
+    monkeypatch.setattr(server, "_relay_send", counting)
+    await server.new_tab(f"{site}/frames.html")
+    await server.navigate(f"{site}/frames.html?again")
+    assert asked == ["f2", "f2"]

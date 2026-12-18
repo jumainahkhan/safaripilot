@@ -536,7 +536,7 @@
         if (!d) {
           if (!hasBox(el)) return;
           const fid = frameIdOf(el);
-          frames.push({ id: fid, src: el.src || "" });
+          frames.push({ id: fid, src: el.src || "", live: !!(store.live && store.live.has(el.contentWindow)) });
           emit(depth, `iframe ${title} [${fid}] (another site's frame)`, "frame");
           return;
         }
@@ -1028,6 +1028,11 @@
         }
         e.source.postMessage({ sp: "safaripilot", kind: "res", id: d.id, res, url: location.href },
           e.origin && e.origin !== "null" ? e.origin : "*");
+      } else if (d.kind === "hello") {
+        // A frame's agent just started (no token in it: the page around the frame sees this too). Outlines
+        // then ask that frame again even if it didn't answer before.
+        store.live = store.live || new WeakSet();
+        if (e.source) store.live.add(e.source);
       } else if (d.kind === "res") {
         const p = store.pending[d.id];
         if (!p || e.source !== p.win) return;
@@ -1035,6 +1040,11 @@
         store.results[d.id] = { res: String(d.res), url: String(d.url || ""), t: Date.now() };
       }
     });
+    if (window !== window.top) {
+      for (const w of new Set([window.parent, window.top])) {
+        try { w.postMessage({ sp: "safaripilot", kind: "hello" }, "*"); } catch (e) { /* gone */ }
+      }
+    }
   };
 
   const pageText = (root) => (root.innerText || root.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
