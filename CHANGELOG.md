@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+After a first real run on Power Automate, where leaving an unsaved flow put up a dialog that blocked
+Safari's scripts for every later call:
+
+- **Ask before losing unsaved changes.** `navigate`, `history`, `close_tab` and clicks on links that
+  replace the page check first whether the page would ask *Leave this page?* (a synthetic
+  `beforeunload`, which can't show a dialog). If it would, they stop and tell Claude to ask the user;
+  the new `discard_changes=true` (on navigate, history, close_tab, click, click_at) clears the page's
+  handlers and goes.
+- **Fail fast while Safari is stuck.** When a page script times out, Safari is marked busy: later
+  calls first send a tiny script with a 3 s timeout and, if that doesn't answer either, fail at once
+  saying a dialog is probably up and to ask the user. `list_tabs` keeps working. Page scripts time out
+  after 15 s instead of 30 s (loading pages still waits as before).
+- **Follow the tab Claude works in.** Reading or acting in a tab makes it the visible tab of its
+  window, only while Safari is the frontmost app (never activating Safari or raising windows).
+  `new_tab` no longer switches tabs when you're in another app. Config: `follow_tab` (default true).
+- **The glow and badge stay** on the tab Claude works in while it's active (working, dimmed while
+  waiting or paused, off when stopped) instead of fading 6 s after each action, and go away when
+  Claude moves to another tab, closes it, or after 2 minutes without a call.
+
 Made for complex web apps (tested against the shapes of Microsoft Power Automate's designer).
 
 - **Outline coverage.** Overlay layers (dialogs, menus, listboxes, popovers, Fluent UI `.ms-Layer` and

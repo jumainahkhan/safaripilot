@@ -24,7 +24,15 @@ from .native import SCREENCAPTURE, blame, screen_recording_help
 
 PAGE_JS = files("safaripilot").joinpath("page.js").read_text()
 OSASCRIPT = "/usr/bin/osascript"
-TIMEOUT = 30.0
+TIMEOUT = 30.0  # commands that load or change tabs
+PAGE_TIMEOUT = 15.0  # one page script (page.js commands finish in well under a second; waits poll)
+PING_TIMEOUT = 3.0  # the tiny script that checks Safari answers again after a timeout
+
+BUSY_HELP = (
+    "Safari isn't answering scripts. A page is probably showing a dialog ('Leave this page?', an alert, a "
+    "sign-in sheet) in one of your tabs, possibly a background one. Ask the user to look at Safari and answer "
+    "it; don't retry until they say so."
+)
 
 ENABLE_JS_HELP = (
     "Safari won't run scripts from other apps yet. In Safari, open Settings → Advanced and turn on "
@@ -62,6 +70,13 @@ function run(argv) {
     w.currentTab = w.tabs[parseInt(argv[2], 10) - 1];
     return '{}';
   }
+  if (cmd === 'follow') {
+    // Show the tab Claude works in, but only while the user is in Safari: no activate(), no raising.
+    if (!s.frontmost()) return JSON.stringify({shown: false});
+    const w = s.windows.byId(parseInt(argv[1], 10)), n = parseInt(argv[2], 10);
+    if (w.currentTab.index() !== n) w.currentTab = w.tabs[n - 1];
+    return JSON.stringify({shown: true});
+  }
   if (cmd === 'front') {
     const w = s.windows.byId(parseInt(argv[1], 10));
     w.currentTab = w.tabs[parseInt(argv[2], 10) - 1];
@@ -90,6 +105,15 @@ function run(argv) {
 
 class SafariError(Exception):
     """Something Safari or macOS refused, with a message meant for Claude and the user."""
+
+
+class SafariTimeout(SafariError):
+    """osascript didn't finish in time."""
+
+
+class SafariBusy(Exception):
+    """Safari stopped answering scripts (probably a dialog is up somewhere): fail fast until it answers.
+    Not a SafariError, so code that shrugs off one failed page call doesn't keep waiting on it."""
 
 
 class PageError(Exception):
@@ -141,6 +165,32 @@ class Safari:
     def __init__(self, token: str | None = None, runner=None):
         self.token = token or secrets.token_hex(4)
         self._run = runner or self._osascript
+        # Set when a tab command timed out: Safari runs Apple Events one at a time, and a dialog the script
+        # can't see (like "Leave this page?") holds up every later one, in every tab. Until a short ping
+        # answers, calls fail at once instead of each waiting for their full timeout.
+        self.busy = False
+
+    async def _tab_call(self, args: list[str], timeout: float) -> str:
+        """A command that touches a tab or the window (and so can wait behind a page's dialog)."""
+        if self.busy:
+            try:
+                await self._timed(["js", args[1], args[2], "1"] if len(args) > 2 else ["list"], PING_TIMEOUT)
+            except SafariTimeout:
+                raise SafariBusy(BUSY_HELP) from None
+            except SafariError:
+                pass  # it answered (with an error about that tab): Safari isn't stuck
+            self.busy = False
+        try:
+            return await self._timed(args, timeout)
+        except SafariTimeout:
+            self.busy = True
+            raise SafariBusy(f"Safari didn't answer within {timeout:g} s. {BUSY_HELP}") from None
+
+    async def _timed(self, args: list[str], timeout: float) -> str:
+        try:
+            return await asyncio.wait_for(self._run(args, timeout), timeout + 0.5)  # osascript's own comes first
+        except TimeoutError:
+            raise SafariTimeout("osascript took too long") from None
 
     async def _osascript(self, args: list[str], timeout: float = TIMEOUT) -> str:
         proc = await asyncio.create_subprocess_exec(
@@ -157,10 +207,7 @@ class Safari:
             out, err = await asyncio.wait_for(proc.communicate(), timeout)
         except TimeoutError:
             proc.kill()
-            raise SafariError(
-                "Safari didn't answer in time. A page may be showing a dialog or be busy; "
-                "check the tab, then try again."
-            ) from None
+            raise SafariTimeout("osascript took too long") from None
         if proc.returncode != 0:
             raise SafariError(_explain(err.decode(errors="replace")))
         return out.decode(errors="replace").rstrip("\n")
@@ -179,22 +226,28 @@ class Safari:
         return json.loads(await self._run(["list"]))
 
     async def tab_url(self, window: int, index: int) -> tuple[str, str]:
-        d = json.loads(await self._run(["url", str(window), str(index)]))
+        d = json.loads(await self._tab_call(["url", str(window), str(index)], PAGE_TIMEOUT))
         return d.get("url") or "", d.get("title") or ""
 
     async def go(self, window: int, index: int, url: str) -> None:
-        await self._run(["go", str(window), str(index), url])
+        await self._tab_call(["go", str(window), str(index), url], TIMEOUT)
 
     async def show(self, window: int, index: int) -> None:
-        await self._run(["show", str(window), str(index)])
+        await self._tab_call(["show", str(window), str(index)], PAGE_TIMEOUT)
+
+    async def follow(self, window: int, index: int) -> bool:
+        """Select the tab in its window if Safari is the frontmost app (never activates or raises anything).
+        Returns whether it did."""
+        d = json.loads(await self._tab_call(["follow", str(window), str(index)], PING_TIMEOUT))
+        return bool(d.get("shown"))
 
     async def front(self, window: int, index: int) -> None:
         """Show the tab, raise its window above Safari's others and bring Safari to the front: real
         clicks, keys and Command-V go to whatever window is frontmost."""
-        await self._run(["front", str(window), str(index)])
+        await self._tab_call(["front", str(window), str(index)], PAGE_TIMEOUT)
 
     async def close(self, window: int, index: int) -> None:
-        await self._run(["close", str(window), str(index)])
+        await self._tab_call(["close", str(window), str(index)], TIMEOUT)
 
     async def new_tab(self, window: int, url: str | None, show: bool = True) -> int:
         d = json.loads(await self._run(["new", str(window), url or "about:blank", "show" if show else ""]))
@@ -209,7 +262,7 @@ class Safari:
         index: int,
         cmd: str,
         args: dict | None = None,
-        timeout: float = TIMEOUT,
+        timeout: float | None = None,
         fn: str | None = None,
     ) -> dict:
         """Run a page.js command in a tab and return its result. fn is JavaScript source for a function
@@ -217,7 +270,7 @@ class Safari:
         js = f"{PAGE_JS}({json.dumps(cmd)}, {json.dumps(args or {})}, {json.dumps(self.token)}"
         js += f", {fn})" if fn else ")"
         try:
-            raw = await self._run(["js", str(window), str(index), js], timeout)
+            raw = await self._tab_call(["js", str(window), str(index), js], timeout or PAGE_TIMEOUT)
         except SafariError as e:
             if "missing value" in str(e):
                 raise SafariError("Safari can't run scripts in that tab (a start page or Safari's own page).") from e

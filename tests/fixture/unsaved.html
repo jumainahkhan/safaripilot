@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><title>Draft</title></head>
+<body>
+<h1>Draft</h1>
+<input aria-label="Title" id="title">
+<a href="/page2.html">Next page</a>
+<a href="/page2.html" target="_blank">Next in a new tab</a>
+<a href="#notes">Jump to notes</a>
+<a href="/page2.html" download>Download it</a>
+<p id="notes">Notes</p>
+<p id="calls">0</p>
+<script>
+  // ?how=listener|property|returnValue|quiet installs one kind of leave-page warning (quiet: a handler
+  // that doesn't ask). Each handler counts its calls, so tests can see they ran.
+  const how = new URLSearchParams(location.search).get("how");
+  const count = () => { const c = document.getElementById("calls"); c.textContent = String(+c.textContent + 1); };
+  if (how === "listener") addEventListener("beforeunload", (e) => { count(); e.preventDefault(); });
+  if (how === "property") onbeforeunload = () => { count(); return "You have unsaved changes"; };
+  if (how === "returnValue") addEventListener("beforeunload", (e) => { count(); e.returnValue = "unsaved"; });
+  if (how === "quiet") addEventListener("beforeunload", () => count());
+</script>
+</body></html>

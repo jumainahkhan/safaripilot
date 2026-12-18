@@ -6,6 +6,11 @@ safaripilot: an MCP server that drives the user's real Safari via JXA (`osascrip
 - Outlines list overlay layers first. Other sites' frames are reached through a postMessage relay in page.js
   (refs `f2:r14`; `server.relay`); Safari itself never answers it, the harness can (`frame_js` op).
   Frames that stay silent are remembered in `Session.silent`; an agent's `hello` marks a frame live again.
+- Before unloading a page (navigate, history, close_tab, links) `server._leave` runs page.js `would_warn`;
+  `discard_changes=true` runs `discard`. A tab-command timeout sets `Safari.busy` (raises `SafariBusy`,
+  deliberately not a `SafariError`); then a ping gates every tab command. `_claim` follows the tab
+  (`follow` JXA, only if Safari is frontmost) and moves the glow (`S.glow_tab`, page.js `unbadge`).
+  The harness has `frontmost`, `hang` and `log` for testing these.
 - Native input calls `Safari.front` first (the harness records it in `FakeNative.calls`). Screenshot tests
   fake `screencapture` as a window image (`window_capture` in test_actions_extra.py) and check crops by colour.
 - Tests: `uv run pytest` (end-to-end tests use the WKWebView harness in tests/harness, never real Safari).

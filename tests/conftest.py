@@ -91,6 +91,9 @@ class Harness:
         self.proc = proc
         self.lock = asyncio.Lock()
         self.current = 1
+        self.frontmost = True  # whether "Safari" is the frontmost app (follow_tab only selects tabs then)
+        self.hang = False  # stop answering, like Safari behind a dialog no script can see
+        self.log: list[list[str]] = []  # the commands sent (page scripts shortened)
 
     async def call(self, **cmd) -> dict:
         async with self.lock:
@@ -104,6 +107,10 @@ class Harness:
 
     async def run(self, args: list[str], timeout: float = 30) -> str:
         cmd = args[0]
+        self.log.append(args[:3] if cmd != "js" else [*args[:3], "1" if args[3] == "1" else "page.js"])
+        if self.hang and cmd not in ("list", "window"):
+            # Like Safari behind a "Leave this page?" dialog: scripts and tab commands never answer.
+            await asyncio.Event().wait()
         if cmd == "list":
             tabs = (await self.call(op="list"))["tabs"]
             title = tabs[self.current - 1]["title"] if tabs else ""
@@ -134,6 +141,10 @@ class Harness:
         if cmd == "show":
             self.current = int(args[2])
             return "{}"
+        if cmd == "follow":  # selects the tab only while Safari is the frontmost app
+            if self.frontmost:
+                self.current = int(args[2])
+            return json.dumps({"shown": self.frontmost})
         if cmd == "front":  # Safari's real one also raises the window and activates Safari
             self.current = int(args[2])
             self.native.calls.append(("front", int(args[1]), int(args[2])))

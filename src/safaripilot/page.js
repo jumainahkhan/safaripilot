@@ -93,7 +93,11 @@
   };
 
   // ---------- badge and glow ----------
-  const badge = (text) => {
+  // They stay on the tab Claude works in while it's active: working (glow on), waiting between calls or
+  // paused (glow dimmed), stopped (glow off). Python removes them ("unbadge") when Claude moves to another
+  // tab; the page's own timer removes them after `release` ms without a call (Python also does it lazily
+  // on its next call, since timers in background tabs can be slowed down).
+  const badge = (text, opts = {}) => {
     let host = document.getElementById(KEY);
     if (!host) {
       host = document.createElement("div");
@@ -103,11 +107,12 @@
       root.innerHTML = `<style>
         .glow{position:fixed;inset:0;box-shadow:inset 0 0 0 3px #0a84ff,inset 0 0 28px rgba(10,132,255,.55);
           border-radius:4px;transition:opacity .4s;pointer-events:none}
+        .glow.dim{opacity:.35}
         .badge{position:fixed;left:12px;bottom:12px;display:flex;gap:6px;align-items:center;pointer-events:auto;
           font:12px -apple-system,system-ui,sans-serif;color:#fff;background:rgba(20,20,24,.92);padding:6px 8px;
           border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,.3);max-width:60vw;transition:opacity .4s}
         .dot{width:8px;height:8px;border-radius:50%;background:#0a84ff;flex:none}
-        .paused .dot{background:#ff9f0a}.stopped .dot{background:#ff453a}
+        .waiting .dot{background:#8e8e93}.paused .dot{background:#ff9f0a}.stopped .dot{background:#ff453a}
         .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
         button{font:inherit;color:#fff;background:#3a3a40;border:0;border-radius:6px;padding:2px 8px;cursor:pointer}
         button:hover{background:#505058}
@@ -131,28 +136,115 @@
       (document.documentElement || document.body).appendChild(host);
       store.host = host;
     }
+    if (opts.wait) store.waitMs = opts.wait;
+    if (opts.release) store.releaseMs = opts.release;
     host.style.visibility = "visible";
     if (text != null) store.text = text;
-    store.hideAt = Date.now() + 6000;
+    store.lastCall = Date.now();
     refreshBadge();
-    clearTimeout(store.timer);
-    store.timer = setTimeout(() => refreshBadge(), 6100);
+    if (!store.tick) store.tick = setInterval(() => {
+      if (Date.now() - store.lastCall > (store.releaseMs || 120000)) unbadge();
+      else refreshBadge();
+    }, 1000);
   };
+  const unbadge = () => {
+    clearInterval(store.tick);
+    store.tick = null;
+    if (store.host) store.host.remove();
+    store.host = null;
+  };
+  // Any call counts as Claude being active in this tab.
+  const touch = () => {
+    if (!store.host) return;
+    store.host.style.visibility = "visible"; // "rect" hides it for a screenshot; any later call shows it again
+    store.lastCall = Date.now();
+    refreshBadge();
+  };
+  const badgeState = () => store.stop ? "stopped" : store.paused ? "paused"
+    : Date.now() - (store.lastCall || 0) > (store.waitMs || 5000) ? "waiting" : "working";
   const refreshBadge = () => {
     const host = store.host;
     if (!host || !host._root) return;
-    const root = host._root;
-    const idle = Date.now() >= store.hideAt && !store.paused && !store.stop;
-    root.querySelector(".glow").classList.toggle("hidden", idle || store.paused || store.stop);
-    root.querySelector(".badge").classList.toggle("hidden", idle);
+    const root = host._root, state = badgeState();
+    host.setAttribute("data-state", state);
+    const glow = root.querySelector(".glow");
+    glow.classList.toggle("hidden", state === "stopped");
+    glow.classList.toggle("dim", state === "waiting" || state === "paused");
     const b = host._badge;
-    b.classList.toggle("paused", !!store.paused);
-    b.classList.toggle("stopped", !!store.stop);
+    for (const k of ["waiting", "paused", "stopped"]) b.classList.toggle(k, state === k);
     root.querySelector(".p").textContent = store.paused ? "Resume" : "Pause";
     root.querySelector(".p").style.display = store.stop ? "none" : "";
     root.querySelector(".s").style.display = store.stop ? "none" : "";
-    root.querySelector(".t").textContent = store.stop ? "Stopped. Claude will ask you how to go on."
-      : store.paused ? "Paused. Press Resume to let Claude continue." : store.text || "";
+    root.querySelector(".t").textContent = state === "stopped" ? "Stopped. Claude will ask you how to go on."
+      : state === "paused" ? "Paused. Press Resume to let Claude continue."
+      : state === "waiting" ? "Claude is working in this tab" : store.text || "";
+  };
+
+  // ---------- leaving the page ----------
+  // Would leaving show "Leave this page?" Fire a synthetic beforeunload in this window and its same-origin
+  // frames and see whether a handler asks to stay (preventDefault, a returnValue, or onbeforeunload
+  // returning a string). A synthetic event can't make the browser show the dialog or leave; the only
+  // patching is on the event object itself. The handlers do run, so one with other side effects (saving a
+  // draft, sending a beacon) does that too. Not detected: handlers that ignore untrusted events
+  // (event.isTrusted), other sites' frames, and pages that decide only at the real unload.
+  const wouldWarn = (win, depth = 0) => {
+    let ev;
+    try {
+      ev = win.document.createEvent("BeforeUnloadEvent");
+      ev.initEvent("beforeunload", false, true);
+    } catch (e) {
+      ev = new win.Event("beforeunload", { cancelable: true });
+    }
+    let asked = false;
+    const prevent = ev.preventDefault;
+    Object.defineProperty(ev, "preventDefault", { value: function () { asked = true; return prevent.call(this); } });
+    let rv = "";
+    Object.defineProperty(ev, "returnValue", {
+      get: () => rv,
+      set: (v) => {
+        rv = v;
+        if (typeof v === "string" ? v !== "" : v === false) asked = true;
+      },
+    });
+    const real = win.BeforeUnloadEvent && ev instanceof win.BeforeUnloadEvent;
+    const own = win.onbeforeunload;
+    if (real || typeof own !== "function") {
+      // On a BeforeUnloadEvent the browser itself counts onbeforeunload's return value (it cancels the event).
+      try { win.dispatchEvent(ev); } catch (e) { /* a throwing handler doesn't stop the unload */ }
+    } else {
+      // A plain Event: call onbeforeunload by hand for its return value, and keep it out of the dispatch.
+      try {
+        win.onbeforeunload = null;
+        const r = own.call(win, ev);
+        if (r !== undefined && r !== null) asked = true;
+        win.dispatchEvent(ev);
+      } catch (e) { /* as above */ } finally {
+        win.onbeforeunload = own;
+      }
+    }
+    if (ev.defaultPrevented) asked = true;
+    if (asked) return true;
+    if (depth > 5) return false;
+    for (const f of win.document.querySelectorAll("iframe,frame")) {
+      const d = sameOriginDoc(f);
+      if (d && d.defaultView && wouldWarn(d.defaultView, depth + 1)) return true;
+    }
+    return false;
+  };
+  // The user chose to discard: let the page go without asking. Only used right before leaving.
+  const discardChanges = (win, depth = 0) => {
+    win.onbeforeunload = null;
+    win.addEventListener("beforeunload", (e) => e.stopImmediatePropagation(), true);
+    const P = win.Event.prototype, prevent = P.preventDefault;
+    P.preventDefault = function () { if (this.type !== "beforeunload") return prevent.call(this); };
+    if (win.BeforeUnloadEvent) {
+      Object.defineProperty(win.BeforeUnloadEvent.prototype, "returnValue", { get: () => "", set: () => {}, configurable: true });
+    }
+    if (depth > 5) return;
+    for (const f of win.document.querySelectorAll("iframe,frame")) {
+      const d = sameOriginDoc(f);
+      if (d && d.defaultView) discardChanges(d.defaultView, depth + 1);
+    }
   };
 
   // ---------- tree helpers ----------
@@ -841,10 +933,29 @@
     return o.text.trim();
   };
 
+  // Where a click would send the page. leaves: a link that would replace the top document (so the page's
+  // beforeunload runs): in the top document or aimed at _top, not opening a new tab, not a download, not a
+  // jump within the same page. Form submits aren't marked: a page usually drops its beforeunload handler
+  // when its form is submitted (saving), which can't be seen before the submit.
   const linkTarget = (el) => {
     const a = el.closest?.("a[href]");
     const out = {};
-    if (a) out.href = a.href;
+    const topLevel = (doc, target) => {
+      const t = (target || "").toLowerCase();
+      return t === "_top" || ((t === "" || t === "_self") && doc === document) || (t === "_parent" && doc.defaultView?.parent === window);
+    };
+    const sameDoc = (u, doc) => {
+      try {
+        const x = new URL(u, doc.baseURI), here = new URL(doc.URL);
+        return x.hash !== "" && x.origin === here.origin && x.pathname === here.pathname && x.search === here.search;
+      } catch (e) { return false; }
+    };
+    if (a) {
+      out.href = a.href;
+      const h = (a.getAttribute("href") || "").trim();
+      if (!h.startsWith("javascript:") && !a.hasAttribute("download") && !sameDoc(a.href, a.ownerDocument) &&
+        topLevel(a.ownerDocument, a.target)) out.leaves = true;
+    }
     const btn = el.closest?.("button, input[type=submit], input[type=image]");
     if (btn && btn.form && (btn.type === "submit" || btn.type === "image")) out.form = btn.formAction || btn.form.action;
     if (el.form && (el.tagName === "INPUT" || el.tagName === "SELECT")) out.form = el.form.action;
@@ -1088,7 +1199,15 @@
         refreshBadge();
         return {};
       case "badge":
-        badge(A.text);
+        badge(A.text, { wait: A.wait, release: A.release });
+        return {};
+      case "unbadge":
+        unbadge();
+        return {};
+      case "would_warn":
+        return { warn: wouldWarn(window) };
+      case "discard":
+        discardChanges(window);
         return {};
       case "outline": {
         const root = A.ref ? byRef(A.ref) : document.body || document.documentElement;
@@ -1271,8 +1390,11 @@
   try {
     installShims();
     installRelay();
+    if (ARGS && ARGS._glow && !(store.host && store.host.isConnected) && CMD !== "rect") badge(ARGS._glow.text, ARGS._glow);
+    if (CMD !== "unbadge") touch();
     if (store.stop && !["state", "resume", "outline", "text", "rect", "console", "network", "find_text", "captcha",
-      "describe", "target", "mark", "hit", "frame_info", "relay", "relay_result", "eval_result"].includes(CMD)) {
+      "describe", "target", "mark", "hit", "frame_info", "relay", "relay_result", "eval_result", "unbadge",
+      "would_warn", "badge"].includes(CMD)) {
       return JSON.stringify({ ok: false, stopped: true, error: "The user pressed Stop in Safari." });
     }
     return JSON.stringify({ ok: true, ...run() });

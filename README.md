@@ -40,10 +40,24 @@ Just ask Claude: *"open news.ycombinator.com in Safari and summarise the top 5 p
 
 - **Allow this site?** When Claude needs a site you haven't allowed, a popup asks: *Don't Allow*,
   *Always Allow* or *Allow for 12 Hours*. After *Don't Allow* it won't ask again for 10 minutes.
-- **The glow and the badge.** While Claude acts in a tab, a blue glow goes around the page and a
-  badge in the bottom-left corner says what it's doing. **Pause** holds Claude's actions until you
-  press **Resume**. **Stop** stops Claude, and it asks you how to go on. If it tries again anyway, a
-  popup asks whether to let it continue.
+- **The glow and the badge.** The tab Claude works in has a blue glow around the page and a badge
+  in the bottom-left corner saying what it's doing. They stay while Claude is active: bright while it
+  acts or reads, dimmed between its calls and while paused, and gone when Claude moves to another
+  tab, closes it, or makes no call for 2 minutes. **Pause** holds Claude's actions until you press
+  **Resume**. **Stop** stops Claude (the glow goes off), and it asks you how to go on. If it tries
+  again anyway, a popup asks whether to let it continue. Screenshots leave them out.
+- **Following along.** While you're in Safari, the tab Claude reads or acts in becomes the visible tab
+  of its window, so you see what it does. When you're in another app, safaripilot leaves your tabs
+  alone and never brings Safari to the front for this (`follow_tab = false` turns it off). Only real
+  mouse clicks, keystrokes and pastes (`native=true`, `paste`) bring the tab's window to the front,
+  because macOS sends them to the frontmost window.
+- **Unsaved changes.** Before Claude navigates, goes back, reloads, closes a tab or clicks a link away
+  from a page that would ask *Leave this page?*, safaripilot stops and Claude asks you whether to save
+  first or discard. Only when you say discard does it go (`discard_changes=true`).
+- **Safari stuck behind a dialog?** A dialog AppleScript can't see (*Leave this page?*, an alert, a
+  sign-in sheet), even in a background tab, holds up scripts in all your tabs. When a page script
+  times out, safaripilot tells Claude to ask you to look at Safari, and later calls fail within a
+  few seconds instead of waiting out a timeout each, until Safari answers again.
 - **Captchas.** Claude doesn't solve them. When one shows up, safaripilot brings the tab forward,
   sends you a notification and waits for you to solve it.
 - **Profiles.** If you use Safari profiles (Personal, Work…), `setup` asks which one Claude uses.
@@ -129,6 +143,12 @@ script inside each page with AppleScript's `do JavaScript`. That has trade-offs:
 - **Tab ids are `window/index`** (like `6192/3`), because Safari gives tabs no lasting id.
   safaripilot follows a tab when an earlier tab closes, but `list_tabs` always has the current ids.
 - **No file uploads** (Safari won't let a script fill a file input).
+- **The unsaved-changes check is a good guess, not a guarantee.** It fires a synthetic
+  `beforeunload` in the page (and its same-site frames) and sees whether a handler asks to stay; the
+  browser can't show a dialog for it, but the page's handlers do run. It can't see handlers that
+  ignore synthetic events, other sites' frames, or a form submit or script navigation: pages
+  usually drop their warning when saving, so form submits aren't checked. If Safari does show the
+  dialog, the next call says so within seconds.
 
 ## Commands
 
@@ -151,6 +171,7 @@ read_only = false                        # true: Claude can look but not click, 
 profile = ""                             # Safari profile Claude uses (e.g. "Personal"); "" = any window
 prompts = true                           # ask in a popup when Claude needs a site you haven't allowed
 audit_redact_urls = false                # true: leave ?query and #fragment out of the log
+follow_tab = true                        # show the tab Claude works in (only while you're in Safari)
 dangerously_allow_all_sites = false      # skips the allowlist. Please don't.
 ```
 

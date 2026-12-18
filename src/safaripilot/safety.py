@@ -31,6 +31,7 @@ class Config:
     audit_log: str = str(STATE_DIR / "audit.jsonl")
     audit_redact_urls: bool = False
     dangerously_allow_all_sites: bool = False
+    follow_tab: bool = True  # show the tab Claude works in, while Safari is the frontmost app
 
     @property
     def audit_path(self) -> Path:
@@ -44,6 +45,7 @@ read_only = false                        # true: Claude can look but not click, 
 profile = ""                             # Safari profile Claude uses (e.g. "Personal"); "" = any window
 prompts = true                           # ask in a popup when Claude needs a site you haven't allowed
 audit_redact_urls = false                # true: leave ?query and #fragment out of the log
+follow_tab = true                        # show the tab Claude works in (only while you're in Safari)
 dangerously_allow_all_sites = false      # skips the allowlist. Please don't.
 """
 
