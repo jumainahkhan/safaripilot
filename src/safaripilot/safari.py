@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
+from .native import SCREENCAPTURE, blame, screen_recording_help
+
 PAGE_JS = files("safaripilot").joinpath("page.js").read_text()
 OSASCRIPT = "/usr/bin/osascript"
 TIMEOUT = 30.0
@@ -189,9 +191,19 @@ class Safari:
     async def new_window(self) -> int:
         return int(json.loads(await self._run(["window"]))["id"])
 
-    async def page(self, window: int, index: int, cmd: str, args: dict | None = None, timeout: float = TIMEOUT) -> dict:
-        """Run a page.js command in a tab and return its result."""
-        js = f"{PAGE_JS}({json.dumps(cmd)}, {json.dumps(args or {})}, {json.dumps(self.token)})"
+    async def page(
+        self,
+        window: int,
+        index: int,
+        cmd: str,
+        args: dict | None = None,
+        timeout: float = TIMEOUT,
+        fn: str | None = None,
+    ) -> dict:
+        """Run a page.js command in a tab and return its result. fn is JavaScript source for a function
+        page.js gets as its 4th argument (run_js sends the code this way, so no eval is needed)."""
+        js = f"{PAGE_JS}({json.dumps(cmd)}, {json.dumps(args or {})}, {json.dumps(self.token)}"
+        js += f", {fn})" if fn else ")"
         try:
             raw = await self._run(["js", str(window), str(index), js], timeout)
         except SafariError as e:
@@ -214,12 +226,12 @@ class Safari:
 
     async def screenshot(self, window: int, crop, max_size: int) -> bytes:
         """Capture a window (even behind others). crop(width, height) gives (x, y, w, h) in its pixels."""
-        if not shutil.which("screencapture"):
+        if not Path(SCREENCAPTURE).exists() and not shutil.which("screencapture"):
             raise SafariError("screencapture isn't available")
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "shot.png"
             proc = await asyncio.create_subprocess_exec(
-                "screencapture",
+                SCREENCAPTURE if Path(SCREENCAPTURE).exists() else "screencapture",
                 "-x",
                 "-o",
                 "-t",
@@ -232,11 +244,7 @@ class Safari:
             )
             _, err = await asyncio.wait_for(proc.communicate(), 15)
             if proc.returncode != 0 or not path.exists() or path.stat().st_size == 0:
-                raise SafariError(
-                    "Couldn't capture the Safari window. Allow Screen Recording for the app running "
-                    "safaripilot in System Settings → Privacy & Security → Screen & System Audio Recording. "
-                    + err.decode(errors="replace").strip()
-                )
+                raise SafariError(screen_recording_help(blame(), err.decode(errors="replace").strip()))
             x = y = w = h = 0
             if crop:
                 pw, ph = png_size(path.read_bytes()[:32])

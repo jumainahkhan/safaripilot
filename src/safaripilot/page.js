@@ -5,10 +5,12 @@
 // the answer for the page's next confirm()/prompt(). `do JavaScript` runs in the page's own world, so
 // the page can see and tamper with all of it; everything read here is untrusted.
 // Returns a JSON string: {ok: true, ...} or {ok: false, error}.
-(function (CMD, ARGS, TOKEN) {
+(function sp(CMD, ARGS, TOKEN, FN) {
   "use strict";
   const ATTR = "data-sp-" + TOKEN;
   const COUNTER = ATTR + "-n";
+  const FATTR = ATTR + "-f";
+  const FCOUNTER = ATTR + "-fn";
   const KEY = "__safaripilot_" + TOKEN;
 
   const INTERACTIVE = [
@@ -154,13 +156,16 @@
   };
 
   // ---------- tree helpers ----------
+  const HTML_NS = "http://www.w3.org/1999/xhtml";
+  const isFrame = (el) => el.tagName === "IFRAME" || el.tagName === "FRAME";
   const parentOf = (el) => el.assignedSlot || el.parentElement || el.getRootNode().host ||
     (el.ownerDocument !== document ? el.ownerDocument.defaultView?.frameElement : null) || null;
+  const styleOf = (el) => (el.ownerDocument.defaultView || window).getComputedStyle(el);
   const rendered = (el) => {
     try {
       if (el.checkVisibility) return el.checkVisibility({ checkVisibilityCSS: true, checkOpacity: false });
     } catch (e) { /* older Safari */ }
-    const cs = getComputedStyle(el);
+    const cs = styleOf(el);
     return cs.display !== "none" && cs.visibility !== "hidden";
   };
   const hasBox = (el) => {
@@ -174,7 +179,51 @@
       return null;
     }
   };
+  // Find the first element matching sel in the document, its open shadow roots and same-origin frames.
+  const deepQuery = (sel) => {
+    const search = (root) => {
+      const hit = root.querySelector(sel);
+      if (hit) return hit;
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) {
+          const h = search(el.shadowRoot);
+          if (h) return h;
+        }
+        if (isFrame(el)) {
+          const d = sameOriginDoc(el);
+          if (d) {
+            const h = search(d);
+            if (h) return h;
+          }
+        }
+      }
+      return null;
+    };
+    return search(document);
+  };
+  // Where a document's viewport sits in the top viewport (0,0 for the top document, or in a frame
+  // whose parent we can't see into).
+  const frameOffset = (doc) => {
+    let x = 0, y = 0;
+    let w = doc.defaultView;
+    for (let i = 0; i < 20 && w && w !== window; i++) {
+      let fe = null;
+      try { fe = w.frameElement; } catch (e) { fe = null; }
+      if (!fe) break;
+      const r = fe.getBoundingClientRect(), cs = styleOf(fe);
+      x += r.left + fe.clientLeft + (parseFloat(cs.paddingLeft) || 0);
+      y += r.top + fe.clientTop + (parseFloat(cs.paddingTop) || 0);
+      w = fe.ownerDocument.defaultView;
+    }
+    return { x, y };
+  };
 
+  const labelledBy = (el) => {
+    const lb = el.getAttribute("aria-labelledby");
+    if (!lb) return "";
+    const root = el.getRootNode();
+    return lb.split(/\s+/).map((id) => root.getElementById?.(id)?.innerText || "").join(" ").trim();
+  };
   const roleOf = (el) => {
     const r = el.getAttribute("role");
     if (r) return r.split(" ")[0];
@@ -190,12 +239,8 @@
   };
   const textOf = (el) => clip(el.innerText ?? el.textContent, 120);
   const nameOf = (el) => {
-    const lb = el.getAttribute("aria-labelledby");
-    if (lb) {
-      const root = el.getRootNode();
-      const s = lb.split(/\s+/).map((id) => root.getElementById?.(id)?.innerText || "").join(" ");
-      if (s.trim()) return clip(s, 120);
-    }
+    const lb = labelledBy(el);
+    if (lb) return clip(lb, 120);
     const al = el.getAttribute("aria-label");
     if (al && al.trim()) return clip(al, 120);
     if (el.labels && el.labels.length) {
@@ -225,27 +270,24 @@
     return r;
   };
   const byRef = (ref) => {
-    const sel = `[${ATTR}="${String(ref).replace(/[^a-z0-9]/gi, "")}"]`;
-    const search = (root) => {
-      const hit = root.querySelector(sel);
-      if (hit) return hit;
-      for (const el of root.querySelectorAll("*")) {
-        if (el.shadowRoot) {
-          const h = search(el.shadowRoot);
-          if (h) return h;
-        }
-        if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
-          const d = sameOriginDoc(el);
-          if (d) {
-            const h = search(d);
-            if (h) return h;
-          }
-        }
-      }
-      return null;
-    };
-    const el = search(document);
+    const el = deepQuery(`[${ATTR}="${String(ref).replace(/[^a-z0-9]/gi, "")}"]`);
     if (!el) throw new Error(`ref ${ref} is gone from the page (it changed or reloaded). Call read_page or find for fresh refs.`);
+    return el;
+  };
+  // Frames get their own ids (f1, f2...). Refs inside another site's frame are written f2:r14.
+  const frameIdOf = (el) => {
+    let f = el.getAttribute(FATTR);
+    if (f) return f;
+    const de = document.documentElement;
+    const n = (parseInt(de.getAttribute(FCOUNTER) || "0", 10) || 0) + 1;
+    de.setAttribute(FCOUNTER, String(n));
+    f = "f" + n;
+    el.setAttribute(FATTR, f);
+    return f;
+  };
+  const byFrame = (id) => {
+    const el = deepQuery(`[${FATTR}="${String(id).replace(/[^a-z0-9]/gi, "")}"]`);
+    if (!el || !isFrame(el)) throw new Error(`frame ${id} is gone from the page. Call read_page for fresh ids.`);
     return el;
   };
 
@@ -276,8 +318,6 @@
       line += ` selected=${q(sel.join(", "))}`;
       const shown = opts.slice(0, 15).map((o) => clip(o.text, 30));
       line += ` options=[${shown.map(q).join(", ")}${opts.length > 15 ? `, …${opts.length - 15} more` : ""}]`;
-    } else if (el.isContentEditable && !el.getAttribute("role")) {
-      // name already holds its text
     }
     const aria = (a) => el.getAttribute(a);
     if (aria("aria-checked") === "true") line += " checked";
@@ -290,114 +330,264 @@
     return line + ` [${refOf(el)}]`;
   };
 
-  // Walk the rendered tree and return outline lines [{depth, line}].
-  const outline = (root, maxLines, query) => {
-    const lines = [];
-    let total = 0;
-    const interactive = new Set();
-    const hasInner = new Set();
-    const docs = [root.ownerDocument || document];
+  // ---------- outline ----------
+  // Overlay layers: dialogs, menus, popovers and the portals UI kits append to <body> (Fluent's
+  // .ms-Layer and .fui-Portal). They are listed first, under "layers:".
+  const LAYER_SEL = "[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open],[popover],.ms-Layer," +
+    ".fui-Portal,[role=menu],[role=listbox]";
+  const LAYER_KIND_SEL = "[role=dialog],[role=alertdialog],[role=menu],[role=listbox],dialog,[aria-modal=true]";
+  const NOT_CLICKABLE = new Set(["HTML", "BODY", "LABEL", "OPTION"]);
+  const WORDY = /[\p{L}\p{N}]/u; // icon fonts draw with private-use characters, which aren't words
+
+  const inside = (el, anc) => {
+    for (let p = parentOf(el); p; p = parentOf(p)) if (p === anc) return true;
+    return false;
+  };
+  const hiddenAncestor = (el, active) => {
+    for (let p = el; p; p = parentOf(p)) {
+      if (p.nodeType === 1 && p.getAttribute("aria-hidden") === "true" && !p.contains(active)) return true;
+    }
+    return false;
+  };
+  const floating = (el) => {
+    for (let e = el, i = 0; e && e.nodeType === 1 && i < 3; e = parentOf(e), i++) {
+      const p = styleOf(e).position;
+      if (p === "fixed" || p === "absolute") return true;
+    }
+    return false;
+  };
+  const popoverOpen = (el) => {
+    try { return el.matches(":popover-open"); } catch (e) { return true; }
+  };
+  const visibleContent = (el) => {
+    if (!(el.innerText || "").trim() && !el.querySelector(INTERACTIVE)) return false;
+    if (hasBox(el)) return true;
+    let n = 0;
+    for (const d of el.querySelectorAll("*")) {
+      if (hasBox(d)) return true;
+      if (++n > 300) break;
+    }
+    return false;
+  };
+  const isLayer = (el) => {
+    const doc = el.ownerDocument;
+    if (el === doc.body || el === doc.documentElement || el.id === KEY) return false;
+    if (!rendered(el) && styleOf(el).display !== "contents") return false;
+    if (el.hasAttribute("popover") && !popoverOpen(el)) return false;
+    const role = (el.getAttribute("role") || "").split(" ")[0];
+    if ((role === "menu" || role === "listbox") &&
+        !el.matches("[aria-modal=true],.ms-Layer,.fui-Portal,dialog,[popover]") && !floating(el)) return false;
+    return visibleContent(el);
+  };
+  const layerKindEl = (el) => (el.matches(LAYER_KIND_SEL) ? el : el.querySelector(LAYER_KIND_SEL) || el);
+  const layerLabel = (el) => {
+    const kindEl = layerKindEl(el);
+    let kind = (kindEl.getAttribute("role") || "").split(" ")[0] || (kindEl.tagName === "DIALOG" ? "dialog" : "");
+    if (!kind || !["dialog", "alertdialog", "menu", "listbox"].includes(kind)) {
+      kind = kindEl.matches("[aria-modal=true]") ? "dialog" : el.hasAttribute("popover") ? "popover" : "layer";
+    }
+    let name = kindEl.getAttribute("aria-label") || labelledBy(kindEl) || "";
+    if (!name.trim()) {
+      const h = el.querySelector("h1,h2,h3,h4,h5,h6,[role=heading]");
+      if (h) name = h.innerText || "";
+    }
+    const modal = el.matches("[aria-modal=true]") || !!el.querySelector("[aria-modal=true]") ||
+      (el.tagName === "DIALOG" && safeModal(el));
+    return `${kind}${name.trim() ? " " + q(clip(name, 80)) : ""}${modal ? " (modal)" : ""}`;
+  };
+  const safeModal = (el) => {
+    try { return el.matches(":modal"); } catch (e) { return false; }
+  };
+
+  // Elements that are controls by markup or role, plus ones that only look clickable: an onclick
+  // property or cursor:pointer (outermost one, without a real control inside).
+  const scan = (root, wantLayers) => {
+    const interactive = new Set(), hasInner = new Set(), cands = [];
+    const cursors = new Map();
+    const cursor = (el) => {
+      let c = cursors.get(el);
+      if (c === undefined) {
+        c = styleOf(el).cursor;
+        cursors.set(el, c);
+      }
+      return c;
+    };
+    const pointerish = (el) => {
+      if (el.namespaceURI !== HTML_NS || NOT_CLICKABLE.has(el.tagName) || SKIP.has(el.tagName) || el.id === KEY) return false;
+      if (typeof el.onclick === "function") return true;
+      if (cursor(el) !== "pointer") return false;
+      const p = parentOf(el);
+      if (p && p.nodeType === 1 && !isFrame(p) && cursor(p) === "pointer") return false;
+      return !el.querySelector(INTERACTIVE);
+    };
     const scanRoots = [root];
     for (let i = 0; i < scanRoots.length; i++) {
-      for (const el of scanRoots[i].querySelectorAll("*")) {
+      const all = scanRoots[i].querySelectorAll("*");
+      // The root itself counts too (read_page with a control's ref).
+      for (const el of i === 0 && root.nodeType === 1 ? [root, ...all] : all) {
         if (el.shadowRoot) scanRoots.push(el.shadowRoot);
-        if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+        if (isFrame(el)) {
           const d = sameOriginDoc(el);
-          if (d) {
-            docs.push(d);
-            scanRoots.push(d.body);
-          }
+          if (d) scanRoots.push(d.body);
         }
-        if (el.matches(INTERACTIVE) || /^H[1-6]$/.test(el.tagName) || el.tagName === "IMG" ||
-            el.tagName === "IFRAME" || el.shadowRoot) {
-          if (el.matches(INTERACTIVE)) interactive.add(el);
+        const inter = el.matches(INTERACTIVE) || pointerish(el);
+        if (inter) interactive.add(el);
+        if (inter || /^H[1-6]$/.test(el.tagName) || el.tagName === "IMG" || isFrame(el) || el.shadowRoot) {
           for (let p = parentOf(el); p && !hasInner.has(p); p = parentOf(p)) hasInner.add(p);
         }
+        if (wantLayers && el.matches(LAYER_SEL)) cands.push(el);
       }
     }
-    const qx = query ? query.toLowerCase() : null;
-    const emit = (depth, line) => {
-      if (qx && !line.toLowerCase().includes(qx)) return;
-      total++;
-      if (lines.length < maxLines) lines.push("  ".repeat(depth) + line);
+    const ok = wantLayers ? cands.filter(isLayer) : [];
+    const layers = ok.filter((el) => !ok.some((o) => o !== el && inside(el, o)));
+    return { interactive, hasInner, layers };
+  };
+
+  const children = (el) => {
+    if (el.shadowRoot) return Array.from(el.shadowRoot.childNodes);
+    if (el.tagName === "SLOT") {
+      const a = el.assignedElements({ flatten: true });
+      return a.length ? a : Array.from(el.children);
+    }
+    if (isFrame(el)) {
+      const d = sameOriginDoc(el);
+      return d ? [d.body] : [];
+    }
+    return Array.from(el.childNodes);
+  };
+
+  // Walk the rendered tree. Returns {lines, total, frames}: frames are other sites' frames, which
+  // Python asks through the frame relay (see "relay" below).
+  const outline = (root, opts) => {
+    const maxLines = opts.max || 400;
+    const qx = opts.query ? String(opts.query).toLowerCase() : null;
+    const onlyControls = opts.filter === "interactive";
+    const showHidden = opts.hidden !== false;
+    const doc = root.ownerDocument || document;
+    const whole = root === doc.body || root === doc.documentElement;
+    const { interactive, hasInner, layers } = scan(root, whole && opts.layers !== false);
+    const layerSet = new Set(layers);
+    const named = new Set(layers.map(layerKindEl)); // their header line already names them
+    const active = document.activeElement;
+    const entries = [];
+    const frames = [];
+    const emit = (d, s, k) => {
+      if (onlyControls && (k === "text" || k === "heading" || k === "img" || k === "landmark")) return;
+      if (qx && k !== "section" && k !== "layer" && !s.toLowerCase().includes(qx)) return;
+      entries.push({ d, s, k });
     };
-    const children = (el) => {
-      if (el.shadowRoot) return Array.from(el.shadowRoot.children);
-      if (el.tagName === "SLOT") {
-        const a = el.assignedElements({ flatten: true });
-        return a.length ? a : Array.from(el.children);
-      }
-      if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
-        const d = sameOriginDoc(el);
-        return d ? [d.body] : [];
-      }
-      return Array.from(el.childNodes);
-    };
-    const walk = (node, depth) => {
+    const walk = (node, depth, hid) => {
       if (node.nodeType === Node.TEXT_NODE) {
         // Loose text next to controls (text inside leaf blocks is emitted with its block).
         const t = clip(node.textContent, 300);
-        if (t && node.parentElement && hasInner.has(node.parentElement)) emit(depth, `text: ${t}`);
+        if (t && node.parentElement && hasInner.has(node.parentElement) && (!hid || WORDY.test(t))) emit(depth, `text: ${t}`, "text");
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       const el = node;
-      if (SKIP.has(el.tagName) || el.id === KEY) return;
-      if (el.getAttribute("aria-hidden") === "true" && !el.contains(document.activeElement)) return;
-      if (!rendered(el) && getComputedStyle(el).display !== "contents") return;
+      if (SKIP.has(el.tagName) || el.id === KEY || layerSet.has(el)) return;
+      if (el.getAttribute("aria-hidden") === "true" && !el.contains(active)) {
+        // Hidden from screen readers. Pages (and modal dialogs) also hide things that are on screen
+        // and clickable, so by default we keep walking and only list what's really visible.
+        if (!showHidden) return;
+        hid = true;
+      }
+      if (!rendered(el) && styleOf(el).display !== "contents") return;
+      if (hid && styleOf(el).opacity === "0") return;
       const t = el.tagName;
       if (interactive.has(el)) {
-        if (!hasBox(el) && !(t === "INPUT" && (el.type === "checkbox" || el.type === "radio"))) {
+        const box = hasBox(el);
+        if (!box && (hid || !(t === "INPUT" && (el.type === "checkbox" || el.type === "radio")))) {
           if (!hasInner.has(el)) return;
         }
-        emit(depth, controlLine(el));
+        emit(depth, controlLine(el), "control");
         if (t === "SELECT" || !hasInner.has(el)) return;
-        for (const c of children(el)) walk(c, depth + 1);
+        for (const c of children(el)) walk(c, depth + 1, hid);
         return;
       }
       if (/^H[1-6]$/.test(t) || el.getAttribute("role") === "heading") {
-        emit(depth, `heading${t[0] === "H" ? t[1] : ""} ${q(clip(el.innerText, 150))}`);
-        if (hasInner.has(el)) for (const c of children(el)) walk(c, depth + 1);
+        const text = clip(el.innerText, 150);
+        if (!hid || WORDY.test(text)) emit(depth, `heading${t[0] === "H" ? t[1] : ""} ${q(text)}`, "heading");
+        if (hasInner.has(el)) for (const c of children(el)) walk(c, depth + 1, hid);
         return;
       }
       if (t === "IMG") {
         const alt = (el.getAttribute("alt") || "").trim();
-        if (alt && hasBox(el)) emit(depth, `img ${q(clip(alt, 100))}`);
+        if (alt && hasBox(el)) emit(depth, `img ${q(clip(alt, 100))}`, "img");
         return;
       }
-      if (t === "IFRAME" || t === "FRAME") {
+      if (isFrame(el)) {
         const d = sameOriginDoc(el);
+        const title = q(clip(el.title || el.getAttribute("aria-label") || el.getAttribute("src") || "", 80));
         if (!d) {
-          if (hasBox(el)) emit(depth, `iframe ${q(clip(el.title || el.src, 80))} (another site's frame: can't read or act inside it)`);
+          if (!hasBox(el)) return;
+          const fid = frameIdOf(el);
+          frames.push({ id: fid, src: el.src || "" });
+          emit(depth, `iframe ${title} [${fid}] (another site's frame)`, "frame");
           return;
         }
-        emit(depth, `iframe ${q(clip(el.title || el.src, 80))}:`);
-        walk(d.body, depth + 1);
+        emit(depth, `iframe ${title} [${frameIdOf(el)}]:`, "frame");
+        walk(d.body, depth + 1, hid);
         return;
       }
       const role = el.getAttribute("role");
       const landmark = LANDMARKS[t] || (role && LANDMARK_ROLES.has(role) ? role : null);
+      if (landmark && named.has(el)) {
+        for (const c of children(el)) walk(c, depth, hid);
+        return;
+      }
       if (landmark && hasInner.has(el)) {
         const label = el.getAttribute("aria-label") || (t === "TABLE" ? el.caption?.innerText : "") || "";
-        emit(depth, `${landmark}${label ? " " + q(clip(label, 60)) : ""}:`);
-        for (const c of children(el)) walk(c, depth + 1);
+        emit(depth, `${landmark}${label ? " " + q(clip(label, 60)) : ""}:`, "landmark");
+        const sub = onlyControls ? depth : depth + 1;
+        for (const c of children(el)) walk(c, sub, hid);
         return;
       }
       if (!hasInner.has(el)) {
         // A leaf block: one text line.
         if (BLOCKS.has(t) || !el.children.length || role) {
           const text = clip(el.innerText, 300);
-          if (text) emit(depth, `text: ${text}`);
+          if (text && (!hid || WORDY.test(text))) emit(depth, `text: ${text}`, "text");
           return;
         }
       }
-      for (const c of children(el)) walk(c, depth);
+      for (const c of children(el)) walk(c, depth, hid);
     };
-    walk(root, 0);
-    // Collapse identical consecutive text lines (nested leaf blocks can repeat text).
-    const out = [];
-    for (const l of lines) if (out[out.length - 1] !== l) out.push(l);
-    return { lines: out, total };
+
+    const shown = layers.map((L) => ({ L, hid: hiddenAncestor(L, active) })).filter((x) => showHidden || !x.hid);
+    let base = 0;
+    if (shown.length) {
+      emit(0, "layers:", "section");
+      for (const { L, hid } of shown) {
+        emit(1, layerLabel(L) + ":", "layer");
+        if (interactive.has(L)) emit(2, controlLine(L), "control");
+        for (const c of children(L)) walk(c, 2, hid);
+      }
+      emit(0, "page:", "section");
+      base = 1;
+    }
+    walk(root, base, showHidden && root !== doc.body && hiddenAncestor(root, active));
+
+    // Collapse identical consecutive lines (nested leaf blocks can repeat text), then drop section
+    // headers that ended up with nothing under them.
+    const dedup = [];
+    for (const e of entries) {
+      const p = dedup[dedup.length - 1];
+      if (!(p && p.d === e.d && p.s === e.s)) dedup.push(e);
+    }
+    const kept = [];
+    for (let i = dedup.length - 1; i >= 0; i--) {
+      const e = dedup[i];
+      if ((e.k === "section" || e.k === "layer") && !(kept.length && kept[kept.length - 1].d > e.d)) continue;
+      kept.push(e);
+    }
+    kept.reverse();
+    return {
+      lines: kept.slice(0, maxLines).map((e) => "  ".repeat(e.d) + e.s),
+      total: kept.length,
+      frames,
+      layers: shown.length,
+    };
   };
 
   // ---------- actions ----------
@@ -420,20 +610,28 @@
     const ev = new Ctor(type, type.startsWith("pointer") ? { pointerId: 1, pointerType: "mouse", isPrimary: true, ...init } : init);
     return el.dispatchEvent(ev);
   };
-  const hover = (el) => {
-    const { x, y } = center(el);
+  const hoverAt = (el, x, y) => {
     for (const t of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) mouse(el, t, x, y);
     return { x, y };
   };
+  const hover = (el, at) => {
+    const p = at || center(el);
+    return hoverAt(el, p.x, p.y);
+  };
+  const FOCUSABLE = "a[href],button,input,select,textarea,summary,iframe,[contenteditable=''],[contenteditable=true],[tabindex]";
+  // A real click focuses the nearest focusable element around the point.
+  const focusTarget = (el) => (el.closest ? el.closest(FOCUSABLE) : null) || el;
   const click = (el, opts) => {
-    const { x, y } = hover(el);
-    const covered = coveredBy(el, x, y);
+    const at = opts.at;
+    const { x, y } = at ? hoverAt(el, at.x, at.y) : hover(el);
+    const covered = at ? null : coveredBy(el, x, y);
     const button = opts.button === "right" ? 2 : 0;
     const times = opts.double ? 2 : 1;
+    const f = focusTarget(el);
     for (let i = 1; i <= times; i++) {
       mouse(el, "pointerdown", x, y, { button, detail: i });
       mouse(el, "mousedown", x, y, { button, detail: i });
-      if (i === 1 && el.focus) el.focus({ preventScroll: true });
+      if (i === 1 && f.focus) f.focus({ preventScroll: true });
       mouse(el, "pointerup", x, y, { button, detail: i });
       mouse(el, "mouseup", x, y, { button, detail: i });
       if (button === 2) mouse(el, "contextmenu", x, y, { button, detail: i });
@@ -441,6 +639,51 @@
     }
     if (opts.double) mouse(el, "dblclick", x, y, { detail: 2 });
     return covered;
+  };
+
+  // What's at (x, y) in CSS pixels of the top viewport: goes into open shadow roots and same-origin
+  // frames. In another site's frame it returns the frame and the point inside it.
+  const hitAt = (x, y) => {
+    const host = store.host;
+    const was = host ? host.style.display : "";
+    if (host) host.style.display = "none"; // the badge isn't part of the page
+    try {
+      let root = document, lx = x, ly = y;
+      for (let depth = 0; depth < 10; depth++) {
+        let el = root.elementFromPoint(lx, ly);
+        if (!el) return null;
+        for (let i = 0; i < 20 && el.shadowRoot; i++) {
+          const inner = el.shadowRoot.elementFromPoint(lx, ly);
+          if (!inner || inner === el) break;
+          el = inner;
+        }
+        if (isFrame(el)) {
+          const r = el.getBoundingClientRect(), cs = styleOf(el);
+          const fx = lx - r.left - el.clientLeft - (parseFloat(cs.paddingLeft) || 0);
+          const fy = ly - r.top - el.clientTop - (parseFloat(cs.paddingTop) || 0);
+          const d = sameOriginDoc(el);
+          if (d) {
+            root = d;
+            lx = fx;
+            ly = fy;
+            continue;
+          }
+          return { el, frame: frameIdOf(el), x: fx, y: fy };
+        }
+        return { el, x: lx, y: ly };
+      }
+      return null;
+    } finally {
+      if (host) host.style.display = was;
+    }
+  };
+  // The control a point belongs to, for describing it: the nearest control around it.
+  const controlAround = (el) => {
+    const c = el.closest ? el.closest(INTERACTIVE) : null;
+    if (c) return c;
+    let top = null;
+    for (let e = el; e && e.nodeType === 1 && styleOf(e).cursor === "pointer"; e = e.parentElement) top = e;
+    return top || el;
   };
 
   const nativeSetter = (el) => {
@@ -465,6 +708,24 @@
     if (down && (k.length === 1 || k === "Enter")) fire(el, "keypress", KE, init);
     fire(el, "keyup", KE, init);
     return down;
+  };
+
+  const TEXT_INPUTS = new Set(["text", "search", "email", "url", "tel", "password", "number", ""]);
+  const isTextField = (el) => !!el && ((el.tagName === "TEXTAREA") ||
+    (el.tagName === "INPUT" && TEXT_INPUTS.has((el.getAttribute("type") || "").toLowerCase())) || el.isContentEditable);
+  const editingHost = (el) => {
+    if (!el || !el.isContentEditable) return el;
+    while (el.parentElement && el.parentElement.isContentEditable) el = el.parentElement;
+    return el;
+  };
+  const deepActive = (doc) => {
+    let a = doc.activeElement;
+    for (let i = 0; i < 20 && a; i++) {
+      if (a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+      else if (isFrame(a) && sameOriginDoc(a)) a = sameOriginDoc(a).activeElement;
+      else break;
+    }
+    return a;
   };
 
   const typeInto = (el, text, clear) => {
@@ -497,6 +758,25 @@
       return;
     }
     throw new Error(`${roleOf(el)} ${q(nameOf(el))} isn't a text field`);
+  };
+
+  // Focus an element for a native paste or keystrokes: caret at the end of a field or editor.
+  const focusFor = (el) => {
+    el = editingHost(el);
+    el.scrollIntoView({ block: "center", behavior: "instant" });
+    if (el.focus) el.focus({ preventScroll: true });
+    if (el.isContentEditable) {
+      const doc = el.ownerDocument;
+      const range = doc.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      const sel = doc.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else if ((el.tagName === "INPUT" || el.tagName === "TEXTAREA") && el.setSelectionRange) {
+      try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) { /* not a text input */ }
+    }
+    return el;
   };
 
   const submitFrom = (el) => {
@@ -538,10 +818,203 @@
     return out;
   };
 
+  // An element's box in CSS pixels of the top viewport (frames' offsets added).
   const rectOf = (el) => {
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const r = el.getBoundingClientRect();
-    return { x: r.left, y: r.top, w: r.width, h: r.height };
+    const o = frameOffset(el.ownerDocument);
+    return { x: r.left + o.x, y: r.top + o.y, w: r.width, h: r.height };
+  };
+
+  // ---------- scrolling ----------
+  const scrollerOf = (el, dx, dy) => {
+    for (let e = el; e && e.nodeType === 1; e = e.parentElement || e.getRootNode().host) {
+      const doc = e.ownerDocument;
+      if (e === doc.documentElement || e === doc.body) return null;
+      const cs = styleOf(e);
+      const y = dy && e.scrollHeight > e.clientHeight + 1 && /(auto|scroll|overlay)/.test(cs.overflowY);
+      const x = dx && e.scrollWidth > e.clientWidth + 1 && /(auto|scroll|overlay)/.test(cs.overflowX);
+      if (x || y) return e;
+    }
+    return null;
+  };
+  // Where to aim at an element: the middle of the part of it inside its viewport.
+  const aimAt = (el) => {
+    const r = el.getBoundingClientRect();
+    const v = el.ownerDocument.defaultView;
+    const l = Math.max(0, r.left), t = Math.max(0, r.top);
+    const rr = Math.min(v.innerWidth, r.right), b = Math.min(v.innerHeight, r.bottom);
+    if (rr <= l || b <= t) return center(el);
+    return { x: (l + rr) / 2, y: (t + b) / 2 };
+  };
+  // Real wheel events, in steps like a trackpad sends. True if the page cancelled them (handled them itself).
+  const wheel = (el, x, y, dx, dy) => {
+    const view = el.ownerDocument.defaultView;
+    mouse(el, "pointermove", x, y);
+    mouse(el, "mousemove", x, y);
+    const steps = Math.max(1, Math.min(20, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 100)));
+    let cancelled = false;
+    let target = el;
+    for (let i = 0; i < steps; i++) {
+      // Virtualized canvases re-render under the pointer: aim each step at what's there now.
+      if (!target.isConnected) target = el.ownerDocument.elementFromPoint(x, y) || el.ownerDocument.body;
+      const ev = new view.WheelEvent("wheel", { bubbles: true, cancelable: true, composed: true, view,
+        clientX: x, clientY: y, screenX: x, screenY: y, deltaX: dx / steps, deltaY: dy / steps, deltaMode: 0 });
+      if (!target.dispatchEvent(ev)) cancelled = true;
+    }
+    return cancelled;
+  };
+  const scrollCmd = (A) => {
+    const dx = A.dx || 0, dy = A.dy || 0, mode = A.mode || "auto";
+    const page = () => ({ y: Math.round(scrollY), height: document.documentElement.scrollHeight, view: innerHeight });
+    let el = A.ref ? byRef(A.ref) : null;
+    if (!el && mode === "wheel" && (dx || dy)) el = hitAt(innerWidth / 2, innerHeight / 2)?.el || document.body;
+    if (!el) {
+      if (A.to === "top") window.scrollTo(0, 0);
+      else if (A.to === "bottom") window.scrollTo(0, document.documentElement.scrollHeight);
+      else window.scrollBy({ left: dx, top: dy, behavior: "instant" });
+      return page();
+    }
+    const name = describe(el);
+    if (!dx && !dy) {
+      el.scrollIntoView({ block: "center", behavior: "instant" });
+      return { ...page(), how: `brought ${name} into view` };
+    }
+    if (mode === "scrollTop") {
+      el.scrollBy({ left: dx, top: dy, behavior: "instant" });
+      return { ...page(), how: `set the scroll position of ${name} (top=${Math.round(el.scrollTop)} of ${el.scrollHeight})` };
+    }
+    const { x, y } = A.at || aimAt(el);
+    badge(`Scrolling ${name}`);
+    const cancelled = wheel(el, x, y, dx, dy);
+    if (cancelled) return { ...page(), how: `sent wheel events to ${name}; the page handled them` };
+    if (mode === "wheel") return { ...page(), how: `sent wheel events to ${name}; the page didn't cancel them` };
+    const s = scrollerOf(el, dx, dy);
+    if (s) {
+      s.scrollBy({ left: dx, top: dy, behavior: "instant" });
+      return { ...page(), how: `sent wheel events to ${name}, then scrolled ${describe(s)} (top=${Math.round(s.scrollTop)} of ${s.scrollHeight})` };
+    }
+    const v = el.ownerDocument.defaultView;
+    v.scrollBy({ left: dx, top: dy, behavior: "instant" });
+    return { ...page(), how: `sent wheel events to ${name}; nothing inside scrolls, so the ${v === window ? "page" : "frame"} scrolled` };
+  };
+
+  // ---------- run_js ----------
+  const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+  const compile = (code) => {
+    try {
+      return new AsyncFn("window", "document", "$ref", "return (" + code + "\n)");
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
+    }
+    return new AsyncFn("window", "document", "$ref", code);
+  };
+  const serialize = (v, max) => {
+    if (v === undefined) return "undefined";
+    const seen = new WeakSet();
+    const s = JSON.stringify(v, function (k, x) {
+      if (x === undefined) return null;
+      if (typeof x === "bigint") return x.toString() + "n";
+      if (typeof x === "function") return `[function ${x.name || "anonymous"}]`;
+      if (typeof x === "symbol") return x.toString();
+      if (x && typeof x === "object") {
+        if (typeof x.nodeType === "number" && typeof x.nodeName === "string") {
+          return x.nodeType === 1 ? `<${describe(x)} [${refOf(x)}]>` : `[${x.nodeName}]`;
+        }
+        if (x.window === x) return "[Window]";
+        if (x instanceof Error || (typeof x.message === "string" && typeof x.stack === "string")) {
+          return { error: String(x.name || "Error"), message: String(x.message) };
+        }
+        if (x instanceof Map) return { "[Map]": Array.from(x.entries()) };
+        if (x instanceof Set) return Array.from(x);
+        if (seen.has(x)) return "[seen before]";
+        seen.add(x);
+      }
+      return x;
+    });
+    return s === undefined ? "undefined" : s;
+  };
+  const errText = (e) => {
+    if (e && typeof e === "object" && "message" in e) return `${e.name || "Error"}: ${e.message}`;
+    try { return "Thrown: " + JSON.stringify(e); } catch (x) { return "Thrown: " + String(e); }
+  };
+  const evalCmd = (A) => {
+    let win = window, doc = document;
+    if (A.frame) {
+      const fe = byFrame(A.frame);
+      const d = sameOriginDoc(fe);
+      if (!d) throw new Error(`frame ${A.frame} is another site's frame`);
+      win = d.defaultView;
+      doc = d;
+    }
+    let fn = FN;
+    if (!fn) {
+      try {
+        fn = compile(String(A.code || ""));
+      } catch (e) {
+        throw new Error(`${e.name}: ${e.message}`); // a SyntaxError, or EvalError when the page's CSP forbids eval
+      }
+    }
+    store.evals = store.evals || {};
+    const id = "e" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    const slot = { done: false };
+    store.evals[id] = slot;
+    const max = A.max || 20000;
+    let p;
+    try {
+      p = Promise.resolve(fn.call(win, win, doc, (r) => byRef(r)));
+    } catch (e) {
+      p = Promise.reject(e);
+    }
+    p.then((v) => {
+      try {
+        const s = serialize(v, max);
+        slot.json = s.length > max ? s.slice(0, max) : s;
+        slot.total = s.length;
+      } catch (e) {
+        slot.error = "the result couldn't be turned into JSON: " + errText(e);
+      }
+      slot.done = true;
+    }, (e) => {
+      slot.error = errText(e);
+      slot.done = true;
+    });
+    return { id };
+  };
+
+  // ---------- frame relay ----------
+  // Safari's `do JavaScript` only runs in a tab's top frame, and the browser keeps the top frame out
+  // of another site's frame. If page.js is running inside such a frame anyway (in our test harness,
+  // which can evaluate in any frame), it answers requests the top frame posts to it: page.js in the
+  // top frame sends {cmd, args} with postMessage and keeps the answer, which Python then collects.
+  // The frame only takes requests from its parent or the top window that carry this session's token,
+  // and the top only accepts answers from the frame window it asked.
+  const installRelay = () => {
+    if (store.relay) return;
+    store.relay = true;
+    store.pending = {};
+    store.results = {};
+    window.addEventListener("message", (e) => {
+      const d = e.data;
+      if (!d || typeof d !== "object" || d.sp !== "safaripilot") return;
+      if (d.kind === "req") {
+        if (window === window.top || (e.source !== window.parent && e.source !== window.top)) return;
+        if (d.token !== TOKEN || typeof d.cmd !== "string") return;
+        let res;
+        try {
+          res = sp(d.cmd, d.args || {}, TOKEN);
+        } catch (err) {
+          res = JSON.stringify({ ok: false, error: String(err && err.message || err) });
+        }
+        e.source.postMessage({ sp: "safaripilot", kind: "res", id: d.id, res, url: location.href },
+          e.origin && e.origin !== "null" ? e.origin : "*");
+      } else if (d.kind === "res") {
+        const p = store.pending[d.id];
+        if (!p || e.source !== p.win) return;
+        delete store.pending[d.id];
+        store.results[d.id] = { res: String(d.res), url: String(d.url || "") };
+      }
+    });
   };
 
   const pageText = (root) => (root.innerText || root.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
@@ -570,7 +1043,7 @@
         return {};
       case "outline": {
         const root = A.ref ? byRef(A.ref) : document.body || document.documentElement;
-        const o = outline(root, A.max || 400, A.query || null);
+        const o = outline(root, { max: A.max || 400, query: A.query || null, filter: A.filter, hidden: A.hidden });
         return { url: location.href, title: document.title, ...o };
       }
       case "text": {
@@ -583,25 +1056,48 @@
         return linkTarget(byRef(A.ref));
       case "describe":
         return { name: describe(byRef(A.ref)) };
+      case "hit": {
+        const h = hitAt(Number(A.x), Number(A.y));
+        if (!h) throw new Error(`nothing at (${A.x}, ${A.y}): that's outside the page's viewport (${innerWidth}x${innerHeight} CSS pixels)`);
+        if (h.frame) return { frame: h.frame, x: h.x, y: h.y, src: h.el.src || "", name: describe(h.el) };
+        const c = controlAround(h.el);
+        return { ref: refOf(h.el), name: describe(c), control: refOf(c), x: h.x, y: h.y, text: isTextField(editingHost(h.el)),
+          ...linkTarget(h.el) };
+      }
       case "click": {
         const el = byRef(A.ref);
-        const name = describe(el);
+        const name = describe(A.at ? controlAround(el) : el);
         badge(`Clicking ${name}`);
         const covered = click(el, A);
         return { name, covered };
       }
       case "hover": {
         const el = byRef(A.ref);
-        badge(`Hovering ${describe(el)}`);
-        hover(el);
-        return { name: describe(el) };
+        const name = describe(A.at ? controlAround(el) : el);
+        badge(`Hovering ${name}`);
+        hover(el, A.at);
+        return { name };
       }
       case "type": {
-        const el = byRef(A.ref);
+        let el = byRef(A.ref);
+        if (A.focused) {
+          // type_at: the field at the point, or what the click there focused.
+          el = editingHost(el);
+          if (!isTextField(el)) {
+            const a = editingHost(deepActive(el.ownerDocument));
+            if (a && isTextField(a)) el = a;
+            else throw new Error(`${describe(controlAround(el))} isn't a text field, and clicking it didn't focus one`);
+          }
+        }
         badge(`Typing into ${describe(el)}`);
         typeInto(el, A.text, A.clear !== false);
         const note = A.submit ? submitFrom(el) : null;
         return { name: describe(el), note };
+      }
+      case "focus": {
+        const el = focusFor(byRef(A.ref));
+        badge(`Pasting into ${describe(el)}`);
+        return { name: describe(el) };
       }
       case "check": {
         const el = byRef(A.ref);
@@ -641,20 +1137,12 @@
         }
         return { note, focus: document.activeElement ? describe(document.activeElement) : null };
       }
-      case "scroll": {
-        if (A.ref) {
-          const el = byRef(A.ref);
-          if (A.dy || A.dx) el.scrollBy({ left: A.dx || 0, top: A.dy || 0, behavior: "instant" });
-          else el.scrollIntoView({ block: "center", behavior: "instant" });
-        } else if (A.to === "top") window.scrollTo(0, 0);
-        else if (A.to === "bottom") window.scrollTo(0, document.documentElement.scrollHeight);
-        else window.scrollBy({ left: A.dx || 0, top: A.dy || 0, behavior: "instant" });
-        return { y: Math.round(window.scrollY), height: document.documentElement.scrollHeight, view: innerHeight };
-      }
+      case "scroll":
+        return scrollCmd(A);
       case "rect":
         if (store.host) store.host.style.visibility = "hidden";  // keep the glow and badge out of screenshots
         return { ...(A.ref ? rectOf(byRef(A.ref)) : {}), innerW: innerWidth, innerH: innerHeight,
-          outerW: outerWidth, outerH: outerHeight, dpr: devicePixelRatio };
+          outerW: outerWidth, outerH: outerHeight, dpr: devicePixelRatio, screenX, screenY };
       case "nav":
         if (A.dir === "back") history.back();
         else if (A.dir === "forward") history.forward();
@@ -684,6 +1172,44 @@
         const el = document.querySelector(sel);
         return { captcha: !!(el && hasBox(el)) };
       }
+      case "eval":
+        badge("Running a script");
+        return evalCmd(A);
+      case "eval_result": {
+        const slot = (store.evals || {})[A.id];
+        if (!slot) throw new Error("that script's result is gone (the page reloaded?)");
+        if (!slot.done) return { pending: true };
+        delete store.evals[A.id];
+        return { done: true, json: slot.json ?? null, total: slot.total || 0, error: slot.error || null };
+      }
+      case "frame_info": {
+        const fe = byFrame(A.frame);
+        const r = fe.getBoundingClientRect(), cs = styleOf(fe);
+        const o = frameOffset(fe.ownerDocument);
+        return { src: fe.src || "", same: !!sameOriginDoc(fe),
+          x: o.x + r.left + fe.clientLeft + (parseFloat(cs.paddingLeft) || 0),
+          y: o.y + r.top + fe.clientTop + (parseFloat(cs.paddingTop) || 0), w: fe.clientWidth, h: fe.clientHeight };
+      }
+      case "relay": {
+        const fe = byFrame(A.frame);
+        const win = fe.contentWindow;
+        if (!win) throw new Error(`frame ${A.frame} has no document`);
+        const id = "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        for (const [k, v] of Object.entries(store.pending)) if (Date.now() - v.t > 60000) delete store.pending[k];
+        store.pending[id] = { win, t: Date.now() };
+        win.postMessage({ sp: "safaripilot", kind: "req", id, token: TOKEN, cmd: A.cmd, args: A.args || {} }, A.origin);
+        return { id };
+      }
+      case "relay_result": {
+        const out = {};
+        for (const id of A.ids || []) {
+          if (store.results[id]) {
+            out[id] = store.results[id];
+            delete store.results[id];
+          }
+        }
+        return { results: out };
+      }
       default:
         throw new Error("unknown command " + CMD);
     }
@@ -691,8 +1217,9 @@
 
   try {
     installShims();
+    installRelay();
     if (store.stop && !["state", "resume", "outline", "text", "rect", "console", "network", "find_text", "captcha",
-      "describe", "target", "mark"].includes(CMD)) {
+      "describe", "target", "mark", "hit", "frame_info", "relay", "relay_result", "eval_result"].includes(CMD)) {
       return JSON.stringify({ ok: false, stopped: true, error: "The user pressed Stop in Safari." });
     }
     return JSON.stringify({ ok: true, ...run() });

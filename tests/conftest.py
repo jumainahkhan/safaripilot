@@ -148,6 +148,48 @@ class Harness:
         raise SafariError("unknown " + cmd)
 
 
+class FakeNative:
+    """Stands in for real input and the clipboard: records what would be sent. paste() acts like
+    Command-V by inserting the text where the focus is (in the harness's current tab)."""
+
+    def __init__(self, harness=None):
+        self.harness = harness
+        self.calls: list[tuple] = []
+        self.capture_ok = True
+        self.fail: str | None = None  # make the next native call fail with this osascript error
+
+    def _maybe_fail(self):
+        if self.fail:
+            from safaripilot.native import NativeError
+
+            msg, self.fail = self.fail, None
+            raise NativeError(msg)
+
+    async def click(self, x, y, button="left", clicks=1):
+        self._maybe_fail()
+        self.calls.append(("click", x, y, button, clicks))
+
+    async def applescript(self, script):
+        self._maybe_fail()
+        self.calls.append(("applescript", script))
+
+    async def paste(self, text, pasteboard="", press=True):
+        self.calls.append(("paste", text))
+        if self.fail:
+            msg, self.fail = self.fail, None
+            return {"seen": text, "restored": 1, "error": msg}
+        code = (
+            "(() => { let a = document.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement)"
+            " a = a.shadowRoot.activeElement; document.execCommand('insertText', false, " + json.dumps(text) + ");"
+            " return 'ok'; })()"
+        )
+        await self.harness.call(op="js", tab=self.harness.current, code=code)
+        return {"seen": text, "restored": 1, "error": None}
+
+    async def can_capture_screen(self):
+        return self.capture_ok
+
+
 @pytest.fixture
 async def browser(harness_bin):
     """A fresh WebKit 'Safari' with one blank tab, wired into the server's session."""
@@ -155,7 +197,8 @@ async def browser(harness_bin):
         str(harness_bin), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
     )
     h = Harness(proc)
-    server.S = server.Session(Safari(token="test", runner=h.run))
+    h.native = FakeNative(h)
+    server.S = server.Session(Safari(token="test", runner=h.run), native=h.native)
     yield h
     proc.stdin.close()
     proc.kill()

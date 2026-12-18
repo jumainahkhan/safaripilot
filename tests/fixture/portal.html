@@ -1,0 +1,58 @@
+<!doctype html>
+<html><head><title>Flow designer</title>
+<style>
+  body { font: 14px -apple-system, sans-serif; margin: 0; }
+  #app { padding: 16px; }
+  .ms-Layer { position: fixed; inset: 0; pointer-events: none; }
+  .panel { pointer-events: auto; position: absolute; right: 0; top: 0; bottom: 0; width: 340px; padding: 12px;
+    background: #fff; border-left: 1px solid #aaa; box-shadow: -4px 0 16px rgba(0,0,0,.2); }
+  .menu { position: absolute; left: 260px; top: 70px; background: #f3f3f3; border: 1px solid #aaa; padding: 4px; }
+  .tile { cursor: pointer; border: 1px solid #ccc; padding: 6px; width: 220px; margin: 8px 0; }
+  .icon { font-family: serif; }
+  [role=option], [role=menuitem] { padding: 4px; cursor: pointer; }
+</style></head>
+<body>
+<!-- Like Fluent UI with a modal panel open: the app is aria-hidden, the panel lives in a portal on <body>. -->
+<div id="app" aria-hidden="true">
+  <header><nav aria-label="Main"><a href="/page2.html">My flows</a></nav></header>
+  <main>
+    <h1>Untitled flow</h1>
+    <button id="add" onclick="document.getElementById('status').textContent='step added'">+ New step</button>
+    <div class="tile" id="tile">Manually trigger a flow</div>
+    <i class="icon" aria-hidden="true">&#xE710;</i>
+    <div style="opacity:0"><button>Invisible button</button></div>
+    <x-card></x-card>
+    <p id="status">no steps</p>
+  </main>
+</div>
+<div class="ms-Layer">
+  <div class="panel" role="dialog" aria-modal="true" aria-labelledby="ph">
+    <h2 id="ph">Choose an operation</h2>
+    <input type="search" aria-label="Search connectors and actions">
+    <div role="listbox" aria-label="Actions">
+      <div role="option" onclick="document.getElementById('picked').textContent='picked email'">Send an email (V2)</div>
+      <div role="option">Post message in a chat</div>
+    </div>
+    <p id="picked"></p>
+    <button>Close</button>
+  </div>
+</div>
+<div class="fui-Portal"><div class="menu" role="menu" aria-label="More"><div role="menuitem">Rename</div><div role="menuitem">Delete</div></div></div>
+<div class="ms-Layer" style="display:none"><div role="dialog" aria-label="Hidden dialog"><button>Ghost</button></div></div>
+<div class="ms-Layer"></div>
+<script>
+  // A React-style handler: no onclick attribute, only a listener and cursor:pointer.
+  document.getElementById('tile').addEventListener('click', () => {
+    document.getElementById('status').textContent = 'trigger chosen';
+  });
+  customElements.define('x-card', class extends HTMLElement {
+    connectedCallback() {
+      const r = this.attachShadow({ mode: 'open' });
+      r.innerHTML = '<div><span>Card in shadow DOM</span> <button>Shadow save</button></div>';
+      r.querySelector('button').addEventListener('click', () => {
+        document.getElementById('status').textContent = 'saved from shadow';
+      });
+    }
+  });
+</script>
+</body></html>

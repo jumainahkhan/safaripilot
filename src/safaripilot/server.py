@@ -3,15 +3,19 @@
 import asyncio
 import functools
 import inspect
+import json
+import math
+import re
 import secrets
-import subprocess
 import time
 from typing import Literal, TypedDict
+from urllib.parse import urlsplit
 
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
+from .native import Native, NativeError, accessibility_help, blame, screen_point, screen_recording_help
 from .safari import PageError, Safari, SafariError, Stopped, Tab, parse_tab_id, png_size
 from .safety import (
     GRANT_HOURS,
@@ -42,7 +46,12 @@ it. If a site is blocked or the user declines it, ask the user instead of workin
 presses Stop in Safari, stop and ask them how to go on; if they press Pause, actions wait until they \
 press Resume. If a page shows a captcha, ask the user to solve it; never try to solve one yourself. \
 Clicks and typing are simulated inside the page, so a few sites that require real input may ignore them; \
-press_key with native=true sends real keystrokes when that matters. When the task is done, close the \
+press_key with native=true sends real keystrokes when that matters. Outlines list overlay layers \
+(dialogs, menus, side panels) first, under "layers:". Refs like f2:r14 are inside another site's frame. \
+When something has no ref (canvases, custom widgets), use click_at/type_at/hover/scroll with x, y in CSS \
+pixels of the viewport (a screenshot says how its pixels map to them); scroll with a ref sends wheel events \
+to that element, which is how canvas apps pan and zoom. paste puts long text into the focused editor, and \
+run_js runs JavaScript in the page when nothing else works. When the task is done, close the \
 tabs you opened with close_tab, unless the user wants to see the result."""
 
 mcp = MCPServer("safaripilot", instructions=INSTRUCTIONS, version=__version__)
@@ -52,12 +61,16 @@ DIFF_LINES = 40
 LOAD_TIMEOUT = 20.0
 PAUSE_LIMIT = 15 * 60
 SHOT_MAX = 1600
+FRAME_WAIT = 0.6  # how long an outline waits for other sites' frames to answer
+RELAY_WAIT = 3.0  # how long an action inside such a frame waits
 MUTATING: set[str] = set()
 
 
 class Session:
-    def __init__(self, safari: Safari | None = None):
+    def __init__(self, safari: Safari | None = None, native: Native | None = None):
         self.safari = safari or Safari()
+        self.native = native or Native()
+        self.silent: set[tuple[str, str]] = set()  # (tab id, frame src) of frames that never answered
         self.current: str | None = None
         self.known: dict[str, str] = {}  # tab id -> last URL we saw there
         self.outlines: dict[str, list[str]] = {}  # tab id -> last outline lines, for diffs
@@ -212,10 +225,193 @@ def _parse(tab_id: str) -> tuple[int, int]:
 
 
 async def page(tab: Tab, cmd: str, args: dict | None = None) -> dict:
-    r = await S.safari.page(tab.window, tab.index, cmd, args)
+    """Run a page.js command. A ref like f2:r14 means r14 inside frame f2: the command goes there."""
+    ref = (args or {}).get("ref")
+    if isinstance(ref, str) and ":" in ref:
+        frame, inner = ref.split(":", 1)
+        r = await relay(tab, frame, cmd, {**(args or {}), "ref": inner})
+    else:
+        r = await S.safari.page(tab.window, tab.index, cmd, args)
     if r.get("dialogs"):
         S.dialogs.extend(r["dialogs"])  # each state call hands them over once
     return r
+
+
+# ---------- other sites' frames ----------
+#
+# Safari's `do JavaScript` only runs in a tab's top frame, and the browser keeps the top frame's
+# script out of another site's frame. page.js answers postMessage requests in any frame it runs in
+# (see "relay" in page.js); Python asks the top frame to pass a command on and then collects the
+# answer. In Safari nothing puts page.js into another site's frame, so such frames don't answer and
+# are listed as unreadable, with native=true coordinates as the way to act in them. The test harness
+# can evaluate in any frame (as a browser extension could), which is how the relay is tested.
+
+
+def _origin(url: str) -> str | None:
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return None
+    return f"{p.scheme}://{p.netloc}" if p.scheme in ("http", "https") and p.netloc else None
+
+
+def _no_answer(frame: str, src: str) -> str:
+    return (
+        f"Frame {frame} ({domain_of(src) or src or 'no address'}) didn't answer. It's another site's frame, and "
+        "Safari only runs safaripilot's script in a tab's top frame, so it can't read or act inside it by ref. "
+        "Use click_at, type_at or press_key with native=true (the real mouse and keyboard; needs Accessibility), "
+        f"or open {src or 'its address'} in its own tab with new_tab."
+    )
+
+
+async def _relay_send(tab: Tab, frame: str, cmd: str, args: dict) -> tuple[str | None, dict]:
+    """Ask frame to run cmd. Returns (message id, frame info); id None for a same-origin frame."""
+    info = await S.safari.page(tab.window, tab.index, "frame_info", {"frame": frame})
+    if info["same"]:
+        return None, info
+    src = info.get("src") or ""
+    origin = _origin(src)
+    if not origin:
+        raise SafariError(f"Frame {frame} has no web address safaripilot can check ({src or 'none'}).")
+    if not allowed(_config(), src):
+        raise Blocked(domain_of(src), f"Frame {frame} is on {domain_of(src)}, which isn't allowed.")
+    r = await S.safari.page(
+        tab.window, tab.index, "relay", {"frame": frame, "origin": origin, "cmd": cmd, "args": args}
+    )
+    return r["id"], info
+
+
+async def _relay_collect(tab: Tab, ids: list[str], timeout: float) -> dict[str, dict]:
+    got: dict[str, dict] = {}
+    end = time.monotonic() + timeout
+    delay = 0.03
+    while True:
+        want = [i for i in ids if i not in got]
+        if not want:
+            return got
+        r = await S.safari.page(tab.window, tab.index, "relay_result", {"ids": want})
+        got.update(r.get("results") or {})
+        if len(got) == len(ids) or time.monotonic() > end:
+            return got
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 0.2)
+
+
+def _relay_parse(frame: str, got: dict) -> dict:
+    url = got.get("url") or ""
+    if url and not allowed(_config(), url):
+        raise Blocked(domain_of(url), f"Frame {frame} is now on {domain_of(url)}, which isn't allowed.")
+    try:
+        result = json.loads(got["res"])
+    except (ValueError, KeyError, TypeError) as e:
+        raise SafariError(f"Frame {frame} gave an unexpected answer.") from e
+    if not result.get("ok"):
+        if result.get("stopped"):
+            raise Stopped(result.get("error", "Stopped"))
+        raise PageError(f"in frame {frame}: {result.get('error', 'the page script failed')}")
+    return result
+
+
+async def relay(tab: Tab, frame: str, cmd: str, args: dict, timeout: float = RELAY_WAIT) -> dict:
+    """Run a page.js command inside frame (an id like f2 from the outline)."""
+    if not re.fullmatch(r"f\d+", frame):
+        raise SafariError(f"'{frame}' isn't a frame id. Frame ids look like f2; refs inside frames like f2:r14.")
+    mid, info = await _relay_send(tab, frame, cmd, args)
+    if mid is None:  # a same-origin frame: page.js reaches it from the top frame directly
+        return await S.safari.page(tab.window, tab.index, cmd, args)
+    got = (await _relay_collect(tab, [mid], timeout)).get(mid)
+    if not got:
+        raise SafariError(_no_answer(frame, info.get("src") or ""))
+    S.silent.discard((tab.id, info.get("src") or ""))  # it answers now: list it in outlines again
+    return _relay_parse(frame, got)
+
+
+def _prefix_refs(lines: list[str], frame: str) -> list[str]:
+    out = []
+    for line in lines:
+        line = re.sub(r" \[f\d+\]( \(another site's frame\))?$", r"\1", line)  # nested frames: not reachable
+        out.append(re.sub(r"\[(r\d+)\]$", rf"[{frame}:\1]", line))
+    return out
+
+
+FRAME_LINE = re.compile(r"^(\s*)(.*) \[(f\d+)\] \(another site's frame\)$")
+
+
+async def outline_data(
+    tab: Tab,
+    ref: str | None = None,
+    query: str | None = None,
+    limit: int = OUTLINE_LINES,
+    filter: str = "all",
+    hidden: bool = True,
+    retry_silent: bool = True,
+) -> dict:
+    """page.js's outline, with what other sites' frames answered merged in under their iframe lines."""
+    args = {"ref": ref, "query": query, "max": limit, "filter": filter, "hidden": hidden}
+    o = await page(tab, "outline", args)
+    if ref and ":" in ref:
+        o["lines"] = _prefix_refs(o["lines"], ref.split(":", 1)[0])
+        return o
+    frames = o.get("frames") or []
+    if not frames:
+        return o
+    cfg = _config()
+    notes: dict[str, str] = {}
+    sent: dict[str, str] = {}
+    srcs = {f["id"]: f.get("src") or "" for f in frames}
+    for fid, src in srcs.items():
+        if not _origin(src):
+            notes[fid] = "another site's frame, no web address"
+        elif not allowed(cfg, src):
+            notes[fid] = f"another site's frame on {domain_of(src)}, which isn't allowed"
+        elif not retry_silent and (tab.id, src) in S.silent:
+            notes[fid] = f"another site's frame on {domain_of(src)}; Safari can't run scripts in it"
+        else:
+            try:
+                sent[fid] = (await _relay_send(tab, fid, "outline", {**args, "ref": None, "max": limit}))[0]
+            except (SafariError, PageError, Blocked) as e:
+                notes[fid] = f"another site's frame: {e}"
+    got = await _relay_collect(tab, [m for m in sent.values() if m], FRAME_WAIT) if sent else {}
+    inserts: dict[str, list[str]] = {}
+    extra = 0
+    for fid, mid in sent.items():
+        g = got.get(mid) if mid else None
+        if not g:
+            S.silent.add((tab.id, srcs[fid]))
+            notes[fid] = (
+                f"another site's frame on {domain_of(srcs[fid])}: Safari can't run scripts in it. Act in it with "
+                "click_at/type_at/press_key native=true, or open it with new_tab"
+            )
+            continue
+        S.silent.discard((tab.id, srcs[fid]))
+        try:
+            r = _relay_parse(fid, g)
+        except (Blocked, PageError, SafariError) as e:
+            notes[fid] = f"another site's frame: {e}"
+            continue
+        inserts[fid] = _prefix_refs(r["lines"], fid)
+        extra += r["total"]
+    lines: list[str] = []
+    placed = set()
+    for line in o["lines"]:
+        m = FRAME_LINE.match(line)
+        if not m:
+            lines.append(line)
+            continue
+        indent, head, fid = m.groups()
+        placed.add(fid)
+        if fid in inserts:
+            lines.append(f"{indent}{head} [{fid}] (another site's frame):")
+            lines.extend(f"{indent}  {x}" for x in inserts[fid])
+        else:
+            lines.append(f"{indent}{head} [{fid}] ({notes.get(fid, 'another site' + chr(39) + 's frame')})")
+    for fid, sub in inserts.items():
+        if fid not in placed and sub:
+            lines.append(f"iframe [{fid}] (another site's frame):")
+            lines.extend("  " + x for x in sub)
+    o["total"] = max(o["total"] + extra, len(lines))
+    o["lines"] = lines[:limit]
+    return o
 
 
 async def wait_loaded(tab: Tab, marker: str | None, timeout: float = LOAD_TIMEOUT) -> dict | None:
@@ -238,23 +434,38 @@ async def wait_loaded(tab: Tab, marker: str | None, timeout: float = LOAD_TIMEOU
     return state if left_old else None
 
 
-async def outline(tab: Tab, ref: str | None = None, query: str | None = None, limit: int = OUTLINE_LINES) -> str:
-    o = await page(tab, "outline", {"ref": ref, "query": query, "max": limit})
+async def outline(
+    tab: Tab,
+    ref: str | None = None,
+    query: str | None = None,
+    limit: int = OUTLINE_LINES,
+    filter: str = "all",
+    hidden: bool = True,
+    max_chars: int | None = None,
+) -> str:
+    o = await outline_data(tab, ref, query, limit, filter, hidden)
     lines = o["lines"]
-    if not ref and not query:
+    if not ref and not query and filter == "all" and hidden:
         S.outlines[tab.id] = lines
     head = f"Tab {tab.id}: {o['title']}\nURL: {o['url']}\n"
     more = ""
     if o["total"] > len(lines):
         more = f"\n({o['total'] - len(lines)} more lines. Use find, or read_page with a section's ref.)"
     body = "\n".join(lines) if lines else "(nothing matched)" if query else "(the page shows nothing readable)"
+    if max_chars and len(body) > max_chars:
+        cut = body.rfind("\n", 0, max_chars)
+        cut = cut if cut > 0 else max_chars
+        more = (
+            f"\n(cut at max_chars={max_chars}: {len(body) - cut} more characters. Use find, filter='interactive', "
+            "or read_page with a section's ref.)"
+        )
+        body = body[:cut]
     return head + untrusted(body) + more
 
 
 async def _diff(tab: Tab) -> str:
     before = S.outlines.get(tab.id)
-    o = await page(tab, "outline", {"max": OUTLINE_LINES})
-    after = o["lines"]
+    after = (await outline_data(tab, retry_silent=False))["lines"]
     S.outlines[tab.id] = after
     if before is None:
         return untrusted("\n".join(after[:DIFF_LINES]))
@@ -298,16 +509,17 @@ async def _hold(tab: Tab) -> None:
         await asyncio.sleep(1)
 
 
-async def act(tab: Tab, cmd: str, args: dict, may_navigate: bool = True) -> tuple[dict, str]:
-    """Run an action and say what it did: the new page's outline, or what changed."""
+async def act(tab: Tab, cmd: str, args: dict, may_navigate: bool = True, run=None) -> tuple[dict, str]:
+    """Run an action and say what it did: the new page's outline, or what changed. run, if given, is an
+    async function doing the action instead of page.js's cmd (real clicks, keys, paste)."""
     await _hold(tab)
     S.dialogs.clear()
     before_tabs = None
-    if may_navigate and cmd == "click":
+    if may_navigate and cmd in ("click", "native"):
         before_tabs = {t.id for t in await S.safari.tabs() if t.window == tab.window}
     marker = secrets.token_hex(4)
     await page(tab, "mark", {"marker": marker})
-    result = await page(tab, cmd, args)
+    result = await run() if run else await page(tab, cmd, args)
     notes: list[str] = []
     if result.get("covered"):
         notes.append(f"Note: {result['covered']} was on top of it; the click went to the element anyway.")
@@ -528,15 +740,28 @@ async def history(action: Literal["back", "forward", "reload"], tab_id: str | No
 
 
 @tool()
-async def read_page(ref: str | None = None, tab_id: str | None = None) -> str:
-    """The page's outline: headings, text and controls with refs. Pass a section's ref to read only it."""
+async def read_page(
+    ref: str | None = None,
+    tab_id: str | None = None,
+    filter: Literal["all", "interactive"] = "all",
+    max_chars: int | None = None,
+    include_hidden_layers: bool = True,
+) -> str:
+    """The page's outline: headings, text and controls with refs. Open dialogs, menus, side panels and
+    popovers come first, under "layers:"; frames are included (refs like f2:r14 are inside another site's
+    frame). ref: read only that section. filter="interactive": controls only. max_chars: cut the outline
+    there. include_hidden_layers=false leaves out what the page hides from screen readers (aria-hidden),
+    even when it's on screen."""
     tab = await resolve(tab_id)
-    return await outline(tab, ref)
+    if max_chars is not None and max_chars < 100:
+        raise ValueError("max_chars must be at least 100")
+    return await outline(tab, ref, filter=filter, hidden=include_hidden_layers, max_chars=max_chars)
 
 
 @tool()
 async def find(query: str, tab_id: str | None = None) -> str:
-    """Outline lines containing query (case-insensitive): a control by its name, or a passage of text."""
+    """Outline lines containing query (case-insensitive): a control by its name, or a passage of text.
+    Searches layers (dialogs, menus, panels) and frames too."""
     tab = await resolve(tab_id)
     return await outline(tab, query=query, limit=60)
 
@@ -570,22 +795,57 @@ def crop_box(r: dict, png_w: int, png_h: int, element: bool) -> tuple[int, int, 
     return (left, top, int(r["innerW"] * k), int(r["innerH"] * k))
 
 
+async def _element_rect(tab: Tab, ref: str) -> dict:
+    """page.js's rect for an element, in the top viewport: frames' offsets added."""
+    r = await page(tab, "rect", {"ref": ref})
+    if ":" in ref:  # inside another site's frame: its rect is in the frame's viewport
+        info = await S.safari.page(tab.window, tab.index, "frame_info", {"frame": ref.split(":", 1)[0]})
+        top = await S.safari.page(tab.window, tab.index, "rect", {})
+        r = {**top, "x": r["x"] + info["x"], "y": r["y"] + info["y"], "w": r["w"], "h": r["h"]}
+    return r
+
+
+def _shot_note(tab: Tab, r: dict, box: tuple[int, int, int, int], w: int, h: int, ref: str | None) -> str:
+    """How the image's pixels map to CSS pixels of the viewport (what click_at and friends take)."""
+    css_w = r["w"] if ref else r["innerW"]
+    scale = css_w / max(1, w)
+    zoom = r["outerW"] / max(1, r["innerW"])
+    zoom = zoom if 0.25 <= zoom <= 5 else 1.0
+    head = (
+        f"Screenshot of {tab.id} ({w}x{h}). Viewport {r['innerW']}x{r['innerH']} CSS pixels, "
+        f"devicePixelRatio {r['dpr']:g}, page zoom {zoom:.2f}. Scale: 1 image pixel = {scale:.3f} CSS pixels"
+    )
+    if ref:
+        x0, y0 = round(r["x"], 1), round(r["y"], 1)
+        return (
+            f"{head}. The element's top-left is at ({x0:g}, {y0:g}) in the viewport, so for click_at use "
+            f"x = {x0:g} + image_x * {scale:.3f}, y = {y0:g} + image_y * {scale:.3f}."
+        )
+    return f"{head}: for click_at use x = image_x * {scale:.3f}, y = image_y * {scale:.3f}."
+
+
 @tool()
 async def screenshot(ref: str | None = None, tab_id: str | None = None, max_size: int = SHOT_MAX) -> list:
-    """A PNG of the tab's page, or of one element by ref. Makes the tab visible in its window first."""
+    """A PNG of the tab's page, or of one element by ref (frames too). Makes the tab visible in its window
+    first. Says the viewport size and how image pixels map to the CSS pixels click_at takes."""
     tab = await resolve(tab_id)
+    if not await S.native.can_capture_screen():
+        raise SafariError(screen_recording_help(blame(), "Screen Recording is off"))
     await S.safari.show(tab.window, tab.index)
     await asyncio.sleep(0.4)
-    r = await page(tab, "rect", {"ref": ref})
+    r = await (_element_rect(tab, ref) if ref else page(tab, "rect", {}))
     await asyncio.sleep(0.15)
+    box: tuple[int, int, int, int] = (0, 0, 0, 0)
 
     def crop(png_w: int, png_h: int):
-        return crop_box(r, png_w, png_h, bool(ref))
+        nonlocal box
+        box = crop_box(r, png_w, png_h, bool(ref))
+        return box
 
     data = await S.safari.screenshot(tab.window, crop, max(200, min(max_size, 2400)))
     w, h = png_size(data)
     await page(tab, "badge", {"text": "Took a screenshot"})
-    return [f"Screenshot of {tab.id} ({w}x{h})", Image(data=data, format="png")]
+    return [_shot_note(tab, r, box, w, h, ref), Image(data=data, format="png")]
 
 
 @tool()
@@ -619,15 +879,143 @@ async def read_network(filter: str = "", limit: int = 50, tab_id: str | None = N
 # ---------- tools: acting ----------
 
 
-@tool(mutates=True)
-async def click(
-    ref: str, double: bool = False, button: Literal["left", "right"] = "left", tab_id: str | None = None
-) -> str:
-    """Click a control by ref. Says what changed, or returns the new page's outline if one loaded."""
-    tab = await resolve(tab_id, act=True)
+def _point(x: float, y: float) -> tuple[float, float]:
+    if not (math.isfinite(x) and math.isfinite(y)) or x < 0 or y < 0:
+        raise ValueError("x and y are CSS pixels of the viewport, from its top-left corner: 0 or more")
+    return float(x), float(y)
+
+
+async def _hit(tab: Tab, x: float, y: float) -> dict:
+    """What's at (x, y): {ref, control, name, x, y (in its own frame), href/form}. Goes into frames."""
+    h = await page(tab, "hit", {"x": x, "y": y})
+    if not h.get("frame"):
+        return h
+    fid = h["frame"]
+    try:
+        inner = await relay(tab, fid, "hit", {"x": h["x"], "y": h["y"]})
+    except SafariError as e:
+        raise SafariError(
+            f"({x:g}, {y:g}) is inside another site's frame [{fid}] ({domain_of(h.get('src', ''))}). {e}"
+        ) from None
+    inner["ref"] = f"{fid}:{inner['ref']}"
+    inner["control"] = f"{fid}:{inner['control']}"
+    return inner
+
+
+async def _guard_hit(h: dict) -> None:
+    for key in ("href", "form"):
+        u = h.get(key)
+        if u and not u.startswith("javascript:") and not u.startswith("#"):
+            await ensure_site(u)
+
+
+async def _click_at(tab: Tab, x: float, y: float, double: bool, button: str) -> str:
+    h = await _hit(tab, x, y)
+    await _guard_hit(h)
+    args = {"ref": h["ref"], "at": {"x": h["x"], "y": h["y"]}, "double": double, "button": button}
+    r, msg = await act(tab, "click", args)
+    return f"Clicked at ({x:g}, {y:g}): {r['name']} [{h['control']}].\n{msg}"
+
+
+async def _native_click(tab: Tab, x: float, y: float, double: bool, button: str) -> str:
+    r = await page(tab, "rect", {})
+    if x > r["innerW"] or y > r["innerH"]:
+        raise ValueError(f"({x:g}, {y:g}) is outside the viewport ({r['innerW']}x{r['innerH']} CSS pixels)")
+    sx, sy = screen_point(r, x, y)
+    await S.safari.show(tab.window, tab.index)
+
+    async def run():
+        try:
+            await S.native.click(sx, sy, button, 2 if double else 1)
+        except NativeError as e:
+            raise SafariError(accessibility_help(blame(), "click with the real mouse", str(e))) from None
+        await asyncio.sleep(0.3)
+        return {}
+
+    _, msg = await act(tab, "native", {}, run=run)
+    return f"Clicked at ({x:g}, {y:g}) with the real mouse (screen point {sx:.0f}, {sy:.0f}).\n{msg}"
+
+
+async def _click_text(tab: Tab, text: str, double: bool, button: str) -> str:
+    o = await outline_data(tab, query=text, limit=200, filter="interactive")
+    want = text.strip().lower()
+    hits = []
+    for line in o["lines"]:
+        m = re.match(r'\s*\S+ "(.*)".*\[((?:f\d+:)?r\d+)\]$', line)
+        if m and want in m.group(1).lower():
+            hits.append((m.group(1).lower() != want, m.group(2), line.strip()))
+    if not hits:
+        raise ValueError(f"No control's name contains {text!r}. Call find or read_page, or use click_at.")
+    hits.sort(key=lambda t: t[0])  # exact names first; layers come first in the outline
+    ref = hits[0][1]
     await _guard_target(tab, ref)
     r, msg = await act(tab, "click", {"ref": ref, "double": double, "button": button})
-    return f"Clicked {r['name']}.\n{msg}"
+    others = f" ({len(hits) - 1} other controls matched too.)" if len(hits) > 1 else ""
+    return f"Clicked {r['name']} [{ref}].{others}\n{msg}"
+
+
+@tool(mutates=True)
+async def click(
+    ref: str | None = None,
+    double: bool = False,
+    button: Literal["left", "right"] = "left",
+    tab_id: str | None = None,
+    x: float | None = None,
+    y: float | None = None,
+    text: str | None = None,
+) -> str:
+    """Click a control by ref. Says what changed, or returns the new page's outline if one loaded.
+    Without a ref: x and y click at that point (CSS pixels of the viewport, like click_at), or text clicks
+    the control whose name contains it (exact names first, open layers first)."""
+    tab = await resolve(tab_id, act=True)
+    if ref:
+        await _guard_target(tab, ref)
+        r, msg = await act(tab, "click", {"ref": ref, "double": double, "button": button})
+        return f"Clicked {r['name']}.\n{msg}"
+    if x is not None and y is not None:
+        x, y = _point(x, y)
+        return await _click_at(tab, x, y, double, button)
+    if text:
+        return await _click_text(tab, text, double, button)
+    raise ValueError("Pass a ref, or x and y, or text.")
+
+
+@tool(mutates=True)
+async def click_at(
+    x: float,
+    y: float,
+    double: bool = False,
+    button: Literal["left", "right"] = "left",
+    native: bool = False,
+    tab_id: str | None = None,
+) -> str:
+    """Click at a point: x, y in CSS pixels of the page's viewport, from its top-left (a screenshot says how
+    its pixels map to these). For things without a ref: canvases, custom widgets. It goes into frames and
+    shadow DOM, and names what it hit. native=true moves the real mouse and clicks (brings Safari to the
+    front; needs Accessibility): use it for another site's frame or a page that ignores simulated clicks."""
+    tab = await resolve(tab_id, act=True)
+    x, y = _point(x, y)
+    if native:
+        return await _native_click(tab, x, y, double, button)
+    return await _click_at(tab, x, y, double, button)
+
+
+@tool(mutates=True)
+async def type_at(
+    x: float, y: float, text: str, submit: bool = False, clear: bool = True, tab_id: str | None = None
+) -> str:
+    """Click at a point (CSS pixels of the viewport, like click_at) and type text into the field there, or
+    into whatever field the click focused. clear=false appends; submit=true then submits its form."""
+    tab = await resolve(tab_id, act=True)
+    x, y = _point(x, y)
+    h = await _hit(tab, x, y)
+    await _hold(tab)
+    await page(tab, "click", {"ref": h["ref"], "at": {"x": h["x"], "y": h["y"]}})
+    if submit:
+        await _guard_target(tab, h["ref"])
+    args = {"ref": h["ref"], "text": text, "submit": submit, "clear": clear, "focused": True}
+    r, msg = await act(tab, "type", args, may_navigate=submit)
+    return f"Clicked at ({x:g}, {y:g}) and typed {len(text)} characters into {r['name']}.\n{msg}"
 
 
 @tool(mutates=True)
@@ -682,11 +1070,21 @@ async def fill_form(fields: list[FormField], submit_ref: str | None = None, tab_
 
 
 @tool(mutates=True)
-async def hover(ref: str, tab_id: str | None = None) -> str:
-    """Move the (simulated) mouse over an element, to open menus or tooltips."""
+async def hover(
+    ref: str | None = None, tab_id: str | None = None, x: float | None = None, y: float | None = None
+) -> str:
+    """Move the (simulated) mouse over an element, to open menus or tooltips. Without a ref, x and y hover
+    that point (CSS pixels of the viewport, like click_at)."""
     tab = await resolve(tab_id, act=True)
-    r, msg = await act(tab, "hover", {"ref": ref}, may_navigate=False)
-    return f"Hovering {r['name']}.\n{msg}"
+    if ref:
+        r, msg = await act(tab, "hover", {"ref": ref}, may_navigate=False)
+        return f"Hovering {r['name']}.\n{msg}"
+    if x is None or y is None:
+        raise ValueError("Pass a ref, or x and y.")
+    x, y = _point(x, y)
+    h = await _hit(tab, x, y)
+    r, msg = await act(tab, "hover", {"ref": h["ref"], "at": {"x": h["x"], "y": h["y"]}}, may_navigate=False)
+    return f"Hovering at ({x:g}, {y:g}): {r['name']} [{h['control']}].\n{msg}"
 
 
 NATIVE_KEYS = {
@@ -736,27 +1134,85 @@ def _native_script(keys: str) -> str:
     return f'tell application "Safari" to activate\ndelay 0.2\ntell application "System Events" to {action}'
 
 
+def _typing_script(text: str) -> str:
+    """AppleScript that types text with real keystrokes, one character at a time."""
+    lines = ['tell application "Safari" to activate', "delay 0.2", 'tell application "System Events"']
+    for ch in text:
+        if ch == "\n":
+            lines.append("  key code 36")
+        elif ch == "\t":
+            lines.append("  key code 48")
+        else:
+            lines.append(f'  keystroke "{ch.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))}"')
+        lines.append("  delay 0.02")
+    lines.append("end tell")
+    return "\n".join(lines)
+
+
 @tool(mutates=True)
-async def press_key(keys: str, native: bool = False, tab_id: str | None = None) -> str:
+async def press_key(keys: str = "", native: bool = False, tab_id: str | None = None, text: str | None = None) -> str:
     """Press a key or combination on the focused element, like Enter, Escape, ArrowDown, Shift+Tab or
     Meta+a. native=true sends a real keystroke instead (brings Safari to the front and needs the
-    Accessibility permission); use it when a site ignores simulated keys."""
+    Accessibility permission); use it when a site ignores simulated keys. text types characters with real
+    keystrokes into whatever has focus (type-ahead in lists and menus, editors, other sites' frames); it
+    needs Accessibility too. With both, keys is pressed first."""
+    if not keys and not text:
+        raise ValueError("Pass keys (like Enter or Shift+Tab), text, or both.")
     tab = await resolve(tab_id, act=True)
-    if not native:
+    if keys and not native and not text:
         r, msg = await act(tab, "key", {"keys": keys})
         return f"Pressed {keys}." + (f" Focus: {r['focus']}." if r.get("focus") else "") + "\n" + msg
-    await _hold(tab)
+    scripts = []
+    if keys:
+        scripts.append(_native_script(keys))
+    if text:
+        if len(text) > 2000:
+            raise ValueError("text is too long for keystrokes (2000 characters at most); use paste or type")
+        scripts.append(_typing_script(text))
     await S.safari.show(tab.window, tab.index)
-    p = await asyncio.to_thread(
-        subprocess.run, ["osascript", "-e", _native_script(keys)], capture_output=True, text=True, timeout=15
-    )
-    if p.returncode != 0:
-        raise SafariError(
-            "Couldn't send the keystroke. Allow Accessibility for the app running safaripilot in "
-            "System Settings → Privacy & Security → Accessibility. " + p.stderr.strip()
-        )
-    await asyncio.sleep(0.5)
-    return f"Pressed {keys} (native).\n" + await _diff(tab)
+
+    async def run():
+        for script in scripts:
+            try:
+                await S.native.applescript(script)
+            except NativeError as e:
+                raise SafariError(accessibility_help(blame(), "send keystrokes", str(e))) from None
+        await asyncio.sleep(0.3)
+        return {}
+
+    _, msg = await act(tab, "native", {}, run=run)
+    did = " and ".join(x for x in (keys and f"pressed {keys}", text and f"typed {len(text)} characters") if x)
+    return f"{did[0].upper() + did[1:]} (native).\n{msg}"
+
+
+@tool(mutates=True)
+async def paste(text: str, ref: str | None = None, tab_id: str | None = None) -> str:
+    """Paste text into the focused element (or focus ref first) through the real clipboard and Command-V,
+    then put the user's clipboard back. Works in editors where type doesn't (contenteditable, Monaco,
+    Lexical, expression boxes) and for long text like JSON. Brings Safari to the front; needs
+    Accessibility for the keystroke."""
+    tab = await resolve(tab_id, act=True)
+    await _hold(tab)
+    if ref:
+        target = (await page(tab, "focus", {"ref": ref}))["name"]
+    else:
+        target = (await page(tab, "state")).get("focus")
+        if not target:
+            raise ValueError("Nothing has focus. Pass the ref of the field or editor to paste into.")
+    await S.safari.show(tab.window, tab.index)
+
+    async def run():
+        try:
+            r = await S.native.paste(text)
+        except NativeError as e:
+            raise SafariError(f"Couldn't paste: {e}") from None
+        if r.get("error"):
+            raise SafariError(accessibility_help(blame(), "press Command-V", r["error"]))
+        await asyncio.sleep(0.2)
+        return r
+
+    _, msg = await act(tab, "native", {}, may_navigate=False, run=run)
+    return f"Pasted {len(text)} characters into {target}; the clipboard is back as it was.\n{msg}"
 
 
 @tool(mutates=True)
@@ -777,13 +1233,107 @@ async def scroll(
     dx: int = 0,
     to: Literal["top", "bottom"] | None = None,
     tab_id: str | None = None,
+    x: float | None = None,
+    y: float | None = None,
+    mode: Literal["auto", "wheel", "scrollTop"] = "auto",
 ) -> str:
-    """Scroll the page by dy/dx pixels, to the top or bottom, or bring ref into view (or scroll inside
-    ref by dy/dx). Useful before a screenshot or to load lazy content."""
+    """Scroll the page by dy/dx pixels, to the top or bottom, or bring ref into view. With ref (or a point
+    x, y in CSS pixels of the viewport) and dy/dx, it sends real wheel events to that element, which is how
+    canvases (flow designers, maps) pan and zoom. mode: "auto" (wheel events; if the page doesn't handle
+    them, scroll the nearest scrollable box), "wheel" (wheel events only) or "scrollTop" (set the
+    element's scroll position directly)."""
     tab = await resolve(tab_id)
-    r = await page(tab, "scroll", {"ref": ref, "dy": dy, "dx": dx, "to": to})
+    args: dict = {"ref": ref, "dy": dy, "dx": dx, "to": to, "mode": mode}
+    if not ref and x is not None and y is not None:
+        x, y = _point(x, y)
+        h = await _hit(tab, x, y)
+        args.update(ref=h["ref"], at={"x": h["x"], "y": h["y"]})
+    r = await page(tab, "scroll", args)
     await asyncio.sleep(0.4)
+    if r.get("how"):
+        how = r["how"]
+        return f"{how[0].upper() + how[1:]}. Page at y={r['y']} of {r['height']}.\n" + await _diff(tab)
     return f"Scrolled to y={r['y']} of {r['height']} (view {r['view']} tall).\n" + await _diff(tab)
+
+
+# ---------- tools: javascript ----------
+
+
+def _js_fn(code: str, body: bool) -> str:
+    inner = f"{{\n{code}\n}}" if body else f"{{ return (\n{code}\n); }}"
+    return f"(async function (window, document, $ref) {inner})"
+
+
+async def _eval_poll(get, timeout: float) -> dict:
+    end = time.monotonic() + timeout
+    delay = 0.02
+    while True:
+        r = await get()
+        if r.get("done"):
+            return r
+        if time.monotonic() > end:
+            raise SafariError(
+                f"The script is still running after {timeout:g}s (its promise hasn't settled). Its result is "
+                "dropped; pass a longer timeout if it needs more time."
+            )
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 0.25)
+
+
+@tool(mutates=True)
+async def run_js(
+    code: str, tab_id: str | None = None, frame: str | None = None, timeout: float = 10.0, max_chars: int = 20000
+) -> str:
+    """Run JavaScript in the page and return its result as JSON (or the error it threw). code is an
+    expression (`document.title`, `await fetch(u).then(r => r.status)`) or a function body with return
+    statements; top-level await works. Elements in the result come back with refs. $ref("r12") gives the
+    element for a ref. frame (an id like f2 from the outline) runs it inside that frame, where window and
+    document are the frame's. Use it when no other tool can do the job."""
+    tab = await resolve(tab_id, act=True)
+    await _hold(tab)
+    timeout = max(0.5, min(timeout, 120))
+    max_chars = max(100, min(max_chars, 200000))
+    if frame and not re.fullmatch(r"f\d+", frame):
+        raise ValueError(f"'{frame}' isn't a frame id; frame ids look like f2.")
+    info = await S.safari.page(tab.window, tab.index, "frame_info", {"frame": frame}) if frame else None
+    lost: Exception | None = None
+    try:
+        if info and not info["same"]:
+            r = await relay(tab, frame, "eval", {"code": code, "max": max_chars})
+            res = await _eval_poll(lambda: relay(tab, frame, "eval_result", {"id": r["id"]}), timeout)
+        else:
+            args = {"frame": frame, "max": max_chars}
+            r = None
+            for body in (False, True):
+                try:
+                    r = await S.safari.page(tab.window, tab.index, "eval", args, fn=_js_fn(code, body))
+                    break
+                except SafariError:
+                    continue  # it didn't parse this way
+            if r is None:
+                # Neither way parsed. Let the page compile it to say why (or say the page forbids eval).
+                r = await S.safari.page(tab.window, tab.index, "eval", {**args, "code": code})
+            mid = r["id"]
+            res = await _eval_poll(lambda: S.safari.page(tab.window, tab.index, "eval_result", {"id": mid}), timeout)
+    except (PageError, SafariError) as e:
+        lost, res = e, {}
+    url, _ = await S.safari.tab_url(tab.window, tab.index)
+    moved = url != S.known.get(tab.id)
+    S.known[tab.id] = url
+    if url and not allowed(_config(), url):
+        await S.safari.page(tab.window, tab.index, "nav", {"dir": "back"})
+        raise Blocked(domain_of(url), f"The script sent the tab to {domain_of(url)}, which isn't allowed; went back.")
+    if lost is not None:
+        if moved:
+            raise SafariError(f"The page went to {url} before the script finished, so its result is lost.")
+        raise lost
+    if res.get("error"):
+        raise PageError(f"The script threw: {res['error']}")
+    out = res.get("json") or "undefined"
+    more = ""
+    if res.get("total", 0) > len(out):
+        more = f"\n(cut at {max_chars} of {res['total']} characters; pass a larger max_chars, or return less.)"
+    return "Result (JSON):\n" + untrusted(out) + more
 
 
 @tool()

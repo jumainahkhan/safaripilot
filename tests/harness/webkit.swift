@@ -2,17 +2,37 @@
 //   {"op":"new","url":"..."} -> {"index":n}     {"op":"go","tab":n,"url":"..."} -> {}
 //   {"op":"js","tab":n,"code":"..."} -> {"result":"..."}   {"op":"url","tab":n} -> {"url","title"}
 //   {"op":"close","tab":n} -> {}    {"op":"list"} -> {"tabs":[{"url","title"}]}
+//   {"op":"frame_js","tab":n,"code":"...","url":"part"} -> {"results":["..."]}: runs code in every
+//      subframe whose URL contains "part" (Safari can't do this; tests use it to stand in for
+//      something that puts page.js inside another site's frame)
+//   {"op":"snapshot","tab":n,"path":"/x.png"} -> {"width","height"}: a PNG of the page, for evidence
 // Each reply is one JSON line on stdout. Errors come back as {"error":"..."}.
 import AppKit
 import WebKit
 
-final class Tabs: NSObject, WKNavigationDelegate, WKUIDelegate {
+final class Tabs: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     var views: [WKWebView] = []
+    var frames: [ObjectIdentifier: [String: WKFrameInfo]] = [:]  // subframes by URL, per web view
     let window = NSWindow(contentRect: NSRect(x: -3000, y: -3000, width: 1200, height: 800),
                           styleMask: [.borderless], backing: .buffered, defer: false)
 
+    // Subframes report themselves (from an isolated world the page can't see) so frame_js can reach them.
+    func configuration() -> WKWebViewConfiguration {
+        let c = WKWebViewConfiguration()
+        let src = "if (window !== window.top) webkit.messageHandlers.spframe.postMessage(location.href)"
+        c.userContentController.addUserScript(WKUserScript(source: src, injectionTime: .atDocumentEnd,
+                                                           forMainFrameOnly: false, in: .defaultClient))
+        c.userContentController.add(self, contentWorld: .defaultClient, name: "spframe")
+        return c
+    }
+
+    func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let v = message.webView, let url = message.body as? String else { return }
+        frames[ObjectIdentifier(v), default: [:]][url] = message.frameInfo
+    }
+
     func make() -> WKWebView {
-        let v = WKWebView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), configuration: WKWebViewConfiguration())
+        let v = WKWebView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800), configuration: configuration())
         v.navigationDelegate = self
         v.uiDelegate = self
         window.contentView?.addSubview(v)
@@ -69,6 +89,35 @@ func handle(_ line: String) {
         v.removeFromSuperview()
         tabs.views.removeAll { $0 === v }
         reply([:])
+    case "frame_js":
+        guard let v = view(cmd), let code = cmd["code"] as? String else { reply(["error": "no tab"]); return }
+        let part = cmd["url"] as? String ?? ""
+        let targets = (tabs.frames[ObjectIdentifier(v)] ?? [:]).filter { part.isEmpty || $0.key.contains(part) }
+        var results: [String] = []
+        let group = DispatchGroup()
+        for (_, info) in targets {
+            group.enter()
+            v.evaluateJavaScript(code, in: info, in: .page) { r in
+                switch r {
+                case .success(let x): results.append(x as? String ?? "\(x)")
+                case .failure(let e): results.append("error: \(e)")
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { reply(["results": results]) }
+    case "snapshot":
+        guard let v = view(cmd), let path = cmd["path"] as? String else { reply(["error": "no tab"]); return }
+        v.takeSnapshot(with: nil) { image, error in
+            guard let image = image, let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else {
+                reply(["error": "snapshot failed: \(String(describing: error))"]); return
+            }
+            do {
+                try png.write(to: URL(fileURLWithPath: path))
+                reply(["width": rep.pixelsWide, "height": rep.pixelsHigh])
+            } catch { reply(["error": "\(error)"]) }
+        }
     case "js":
         guard let v = view(cmd), let code = cmd["code"] as? String else { reply(["error": "no tab"]); return }
         v.evaluateJavaScript(code) { result, error in

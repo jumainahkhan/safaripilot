@@ -1,0 +1,46 @@
+<!doctype html>
+<html><head><title>Canvas</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  #pane { position: relative; width: 800px; height: 200px; overflow: hidden; border: 1px solid #888; }
+  .node { position: absolute; top: 60px; width: 150px; height: 40px; background: #def; border: 1px solid #36c; }
+  #list { height: 100px; overflow: auto; border: 1px solid #888; width: 300px; }
+  #tip { display: none; }
+</style></head>
+<body>
+<!-- Like React Flow: only nodes in view exist; the wheel pans the canvas, not the window. -->
+<div id="pane"><div id="viewport"></div></div>
+<p id="log"></p>
+<div id="list"><div style="height:1000px">Long list</div></div>
+<canvas id="paint" width="200" height="100" style="display:block;border:1px solid #000"></canvas>
+<p id="clicks">no clicks</p>
+<div id="hoverme" style="width:120px;height:30px;background:#eee">Hover zone</div>
+<p id="tip">Tooltip shown</p>
+<input id="free" placeholder="Free field" style="width:200px">
+<div style="height:2000px"></div>
+<script>
+  let tx = 0;
+  const pane = document.getElementById('pane'), vp = document.getElementById('viewport');
+  const nodes = Array.from({ length: 12 }, (_, i) => ({ x: i * 300 + 20, label: 'Step ' + (i + 1) }));
+  function render() {
+    vp.innerHTML = '';
+    for (const n of nodes) {
+      const left = n.x + tx;
+      if (left < -150 || left > 800) continue;
+      const d = document.createElement('div');
+      d.className = 'node'; d.tabIndex = 0; d.setAttribute('role', 'button');
+      d.textContent = n.label; d.style.left = left + 'px';
+      vp.appendChild(d);
+    }
+    document.getElementById('log').textContent = 'pan ' + tx;
+  }
+  pane.addEventListener('wheel', (e) => { e.preventDefault(); tx -= e.deltaY; render(); }, { passive: false });
+  const paint = document.getElementById('paint');
+  paint.addEventListener('click', (e) => {
+    const r = paint.getBoundingClientRect();
+    document.getElementById('clicks').textContent = `canvas click ${Math.round(e.clientX - r.left)},${Math.round(e.clientY - r.top)}`;
+  });
+  document.getElementById('hoverme').addEventListener('mouseover', () => { document.getElementById('tip').style.display = 'block'; });
+  render();
+</script>
+</body></html>

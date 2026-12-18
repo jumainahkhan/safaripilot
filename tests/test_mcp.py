@@ -13,3 +13,4 @@ async def test_stdio_lists_tools():
         assert init.server_info.name == "safaripilot"
         names = {t.name for t in (await s.list_tools()).tools}
     assert {"list_tabs", "new_tab", "click", "type", "fill_form", "screenshot", "read_page"} <= names
+    assert {"click_at", "type_at", "run_js", "paste"} <= names
