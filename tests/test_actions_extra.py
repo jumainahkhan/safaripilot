@@ -240,7 +240,7 @@ async def test_press_key_text_types_native_keystrokes(browser, site):
         await server.press_key()
     # The simulated path is unchanged.
     r = await server.press_key("Tab")
-    assert r.startswith("Pressed Tab.") and len(browser.native.calls) == 3
+    assert r.startswith("Pressed Tab.") and len([c for c in browser.native.calls if c[0] == "applescript"]) == 3
 
 
 async def test_press_key_native_needs_accessibility(browser, site):
@@ -326,3 +326,49 @@ async def test_screenshot_permission_errors_name_the_app(browser, site, monkeypa
     note, img = await server.screenshot()
     assert img.data[:4] == b"\x89PNG"
     assert "Warning: macOS says Screen Recording is off for Terminal" in note
+
+
+# ---------- regressions from the review ----------
+
+
+async def test_type_at_on_a_link_to_a_blocked_site_never_clicks_it(browser, site, no_popups):
+    """type_at clicks first; on a link to a site that isn't allowed it must refuse before the click."""
+    import asyncio
+
+    await server.new_tab(f"{site}/index.html")
+    b = await box('a[href*="127.0.0.1"]')
+    with pytest.raises(ToolError, match="127.0.0.1") as e:
+        await server.type_at(b["x"] + 3, b["y"] + 3, "hi")
+    assert "went back" not in str(e.value)  # refused up front, not undone afterwards
+    await asyncio.sleep(0.8)
+    url = (await browser.call(op="url", tab=browser.current))["url"]
+    assert url == f"{site}/index.html"
+
+
+async def test_native_input_raises_the_tabs_window_first(browser, site):
+    """Real clicks, keys and Command-V go to the frontmost window, so each first raises the tab's own."""
+    out = await server.new_tab(f"{site}/index.html")
+    tab = (await server.resolve(None)).id
+    await server.new_tab(f"{site}/page2.html")  # another tab is now current
+    calls = browser.native.calls
+
+    await server.click_at(10, 20, native=True, tab_id=tab)
+    assert calls[-2:] == [("front", 100, 1), calls[-1]] and calls[-1][0] == "click"
+    await server.press_key("Enter", native=True, tab_id=tab)
+    assert calls[-2][0] == "front" and calls[-1][0] == "applescript"
+    await server.paste("hello", ref=ref(out, r'textbox "Notes"'), tab_id=tab)
+    assert calls[-2] == ("front", 100, 1) and calls[-1] == ("paste", "hello")
+    assert browser.current == 1
+
+
+async def test_front_raises_the_window_and_activates_safari():
+    sent = []
+
+    async def runner(args, timeout=30):
+        sent.append(args)
+        return "{}"
+
+    await safari.Safari(token="t", runner=runner).front(7, 2)
+    assert sent == [["front", "7", "2"]]
+    branch = safari.JXA.split("cmd === 'front'", 1)[1].split("if (cmd ===", 1)[0]
+    assert "w.currentTab" in branch and "w.index = 1" in branch and "s.activate()" in branch

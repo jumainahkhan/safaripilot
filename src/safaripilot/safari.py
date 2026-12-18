@@ -62,6 +62,13 @@ function run(argv) {
     w.currentTab = w.tabs[parseInt(argv[2], 10) - 1];
     return '{}';
   }
+  if (cmd === 'front') {
+    const w = s.windows.byId(parseInt(argv[1], 10));
+    w.currentTab = w.tabs[parseInt(argv[2], 10) - 1];
+    w.index = 1;
+    s.activate();
+    return '{}';
+  }
   if (cmd === 'close') { tab(argv[1], argv[2]).close(); return '{}'; }
   if (cmd === 'new') {
     const w = s.windows.byId(parseInt(argv[1], 10));
@@ -180,6 +187,11 @@ class Safari:
 
     async def show(self, window: int, index: int) -> None:
         await self._run(["show", str(window), str(index)])
+
+    async def front(self, window: int, index: int) -> None:
+        """Show the tab, raise its window above Safari's others and bring Safari to the front: real
+        clicks, keys and Command-V go to whatever window is frontmost."""
+        await self._run(["front", str(window), str(index)])
 
     async def close(self, window: int, index: int) -> None:
         await self._run(["close", str(window), str(index)])

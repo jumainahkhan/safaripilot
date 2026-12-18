@@ -134,6 +134,10 @@ class Harness:
         if cmd == "show":
             self.current = int(args[2])
             return "{}"
+        if cmd == "front":  # Safari's real one also raises the window and activates Safari
+            self.current = int(args[2])
+            self.native.calls.append(("front", int(args[1]), int(args[2])))
+            return "{}"
         if cmd == "close":
             await self.call(op="close", tab=int(args[2]))
             if self.current >= int(args[2]) and self.current > 1:

@@ -927,9 +927,9 @@ async def _native_click(tab: Tab, x: float, y: float, double: bool, button: str)
     if x > r["innerW"] or y > r["innerH"]:
         raise ValueError(f"({x:g}, {y:g}) is outside the viewport ({r['innerW']}x{r['innerH']} CSS pixels)")
     sx, sy = screen_point(r, x, y)
-    await S.safari.show(tab.window, tab.index)
 
     async def run():
+        await S.safari.front(tab.window, tab.index)  # real input goes to the frontmost window
         try:
             await S.native.click(sx, sy, button, 2 if double else 1)
         except NativeError as e:
@@ -1014,6 +1014,7 @@ async def type_at(
     tab = await resolve(tab_id, act=True)
     x, y = _point(x, y)
     h = await _hit(tab, x, y)
+    await _guard_hit(h)  # the click comes first, and it may follow a link: check where to, as click_at does
     await _hold(tab)
     await page(tab, "click", {"ref": h["ref"], "at": {"x": h["x"], "y": h["y"]}})
     if submit:
@@ -1174,9 +1175,9 @@ async def press_key(keys: str = "", native: bool = False, tab_id: str | None = N
         if len(text) > 2000:
             raise ValueError("text is too long for keystrokes (2000 characters at most); use paste or type")
         scripts.append(_typing_script(text))
-    await S.safari.show(tab.window, tab.index)
 
     async def run():
+        await S.safari.front(tab.window, tab.index)  # real keys go to the frontmost window
         for script in scripts:
             try:
                 await S.native.applescript(script)
@@ -1204,9 +1205,9 @@ async def paste(text: str, ref: str | None = None, tab_id: str | None = None) ->
         target = (await page(tab, "state")).get("focus")
         if not target:
             raise ValueError("Nothing has focus. Pass the ref of the field or editor to paste into.")
-    await S.safari.show(tab.window, tab.index)
 
     async def run():
+        await S.safari.front(tab.window, tab.index)  # real input goes to the frontmost window
         try:
             r = await S.native.paste(text)
         except NativeError as e:
