@@ -282,3 +282,28 @@ async def test_a_silent_frame_is_asked_again_after_navigating(browser, site, mon
     await server.new_tab(f"{site}/frames.html")
     await server.navigate(f"{site}/frames.html?again")
     assert asked == ["f2", "f2"]
+
+
+async def test_live_frame_that_answers_slowly_still_shows(browser, site, monkeypatch):
+    """A slow machine: the frame's answers come later than FRAME_WAIT. A frame known to be live
+    is waited for."""
+    safety.set_config_value("allowlist", ["localhost", "127.0.0.1"])
+    out = await server.new_tab(f"{site}/frames.html")
+    assert "Safari can't run scripts in it" in out  # no agent yet: remembered as silent
+    await install_agent(browser)
+    real = server.S.safari.page
+    sent_at = [0.0]
+
+    async def slow(window, index, cmd, args=None, **kw):
+        # The frame's answer only shows up a while after the request was passed on to it.
+        if cmd == "relay":
+            sent_at[0] = server.time.monotonic()
+        elif cmd == "relay_result":
+            ready = sent_at[0] + server.FRAME_WAIT + 0.4
+            if server.time.monotonic() < ready:
+                return {"results": {}}
+        return await real(window, index, cmd, args, **kw)
+
+    monkeypatch.setattr(server.S.safari, "page", slow)
+    out = await server.read_page()
+    assert re.search(r'^  button "Sign in" \[f2:r\d+\]$', out, re.M), out

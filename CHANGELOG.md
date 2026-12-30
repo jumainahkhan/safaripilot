@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Frames known to answer (their agent said hello) are waited for up to 3 s in outlines and diffs,
+  not 0.6 s, so a slow machine doesn't drop them (outlines still return as soon as every frame answers).
 - **upload_file(paths, ref)** attaches files from the Mac to a file field without a file picker: the
   bytes go to the page in chunks, become `File` objects, and are put in the input with a
   `DataTransfer` (then `input` and `change` fire). `ref` may be the field, its label, an

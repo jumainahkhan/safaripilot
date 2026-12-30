@@ -455,7 +455,10 @@ async def outline_data(
                 sent[fid] = (await _relay_send(tab, fid, "outline", {**args, "ref": None, "max": limit}))[0]
             except (SafariError, PageError, Blocked) as e:
                 notes[fid] = f"another site's frame: {e}"
-    got = await _relay_collect(tab, [m for m in sent.values() if m], FRAME_WAIT) if sent else {}
+    # A frame whose agent said hello is known to answer, so a slow machine gets the longer wait for it
+    # (collecting ends as soon as every frame has answered).
+    wait = RELAY_WAIT if live & sent.keys() else FRAME_WAIT
+    got = await _relay_collect(tab, [m for m in sent.values() if m], wait) if sent else {}
     inserts: dict[str, list[str]] = {}
     extra = 0
     for fid, mid in sent.items():
