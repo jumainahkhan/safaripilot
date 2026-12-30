@@ -11,6 +11,8 @@ safaripilot: an MCP server that drives the user's real Safari via JXA (`osascrip
   deliberately not a `SafariError`); then a ping gates every tab command. `_claim` follows the tab
   (`follow` JXA, only if Safari is frontmost) and moves the glow (`S.glow_tab`, page.js `unbadge`).
   The harness has `frontmost`, `hang` and `log` for testing these.
+- `upload_file` sends files base64 in `upload_chunk` calls (argv is ~1 MB), then page.js `upload` sets
+  `input.files` from a DataTransfer or drops on the element. `ask_upload` / `upload_dirs` gate it.
 - Native input calls `Safari.front` first (the harness records it in `FakeNative.calls`). Screenshot tests
   fake `screencapture` as a window image (`window_capture` in test_actions_extra.py) and check crops by colour.
 - Tests: `uv run pytest` (end-to-end tests use the WKWebView harness in tests/harness, never real Safari).

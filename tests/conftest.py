@@ -27,8 +27,14 @@ WINDOW = 100
 @pytest.fixture(autouse=True)
 def no_popups(monkeypatch):
     """Tests never show real dialogs. A test sets `answers` to choose what the popup would say."""
-    answers = {"site": "no", "continue": False}
+    answers = {"site": "no", "continue": False, "upload": "no", "asked_upload": []}
     monkeypatch.setattr(server, "ask_site", lambda domain, url="": answers["site"])
+
+    def ask_upload(names, folders, domain):
+        answers["asked_upload"].append((names, folders, domain))
+        return answers["upload"]
+
+    monkeypatch.setattr(server, "ask_upload", ask_upload)
     monkeypatch.setattr(server, "ask_continue_after_stop", lambda: answers["continue"])
     monkeypatch.setattr(server, "notify", lambda text: None)
     return answers

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **upload_file(paths, ref)** attaches files from the Mac to a file field without a file picker: the
+  bytes go to the page in chunks, become `File` objects, and are put in the input with a
+  `DataTransfer` (then `input` and `change` fire). `ref` may be the field, its label, an
+  *Upload*/*Attach* button (the hidden input in the same widget is found) or a drop area (gets
+  `dragenter`/`dragover`/`drop`). The user is asked in a popup before files leave the Mac, unless
+  their folder is in the new `upload_dirs` setting (*Always Allow This Folder* adds it). Hidden paths
+  and `~/Library` are refused; 25 MB per call.
+
 After a first real run on Power Automate, where leaving an unsaved flow put up a dialog that blocked
 Safari's scripts for every later call:
 

@@ -32,6 +32,7 @@ class Config:
     audit_redact_urls: bool = False
     dangerously_allow_all_sites: bool = False
     follow_tab: bool = True  # show the tab Claude works in, while Safari is the frontmost app
+    upload_dirs: list[str] = field(default_factory=list)  # folders upload_file may use without asking
 
     @property
     def audit_path(self) -> Path:
@@ -46,6 +47,7 @@ profile = ""                             # Safari profile Claude uses (e.g. "Per
 prompts = true                           # ask in a popup when Claude needs a site you haven't allowed
 audit_redact_urls = false                # true: leave ?query and #fragment out of the log
 follow_tab = true                        # show the tab Claude works in (only while you're in Safari)
+upload_dirs = []                         # folders Claude may upload files from without asking each time
 dangerously_allow_all_sites = false      # skips the allowlist. Please don't.
 """
 
@@ -254,6 +256,26 @@ def ask_continue_after_stop() -> bool:
         'cancel button "Keep Stopped" giving up after 120'
     )
     return code == 0 and "Let Claude Continue" in out and "gave up:true" not in out
+
+
+def ask_upload(names: list[str], folders: list[str], domain: str) -> str:
+    """Ask before files leave the Mac. Returns 'once', 'folder' (also allow those folders from now on) or 'no'."""
+    shown = ", ".join(names) if len(names) < 4 else f"{', '.join(names[:3])} and {len(names) - 3} more"
+    where = folders[0] if len(folders) == 1 else "several folders"
+    msg = f"Claude wants to upload {shown} to {domain or 'this page'} in Safari.\n\nFrom {where}"
+    allow_dir = "Always Allow This Folder" if len(folders) == 1 else "Always Allow These Folders"
+    script = (
+        f'display dialog {_as_string(msg)} with title "safaripilot" '
+        f'buttons {{"Don\'t Upload", "{allow_dir}", "Upload"}} '
+        'default button "Upload" cancel button "Don\'t Upload" '
+        "with icon caution giving up after 120"
+    )
+    code, out = _osascript(script)
+    if code != 0 or "gave up:true" in out:
+        return "no"
+    if allow_dir in out:
+        return "folder"
+    return "once" if "Upload" in out else "no"
 
 
 def notify(text: str) -> None:

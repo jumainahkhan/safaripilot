@@ -1,0 +1,36 @@
+<!doctype html>
+<html><head><title>Upload</title></head>
+<body>
+<h1>Apply</h1>
+<form id="apply">
+  <div class="field">
+    <span>Resume/CV</span>
+    <button type="button" id="attach" onclick="document.getElementById('resume').click()">Attach</button>
+    <input type="file" id="resume" accept=".pdf,.doc,.docx" style="display:none">
+    <span id="resume-name">No file chosen</span>
+  </div>
+  <label>Photos <input type="file" id="photos" multiple accept="image/*"></label>
+  <div id="drop" role="button" tabindex="0" style="width:200px;height:60px;border:2px dashed #888">Drop your cover letter here</div>
+  <p id="dropped">nothing dropped</p>
+</form>
+<script>
+  window.got = {};
+  const read = (f) => new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsText(f); });
+  document.getElementById("resume").addEventListener("change", async (e) => {
+    const f = e.target.files[0];
+    document.getElementById("resume-name").textContent = f.name;
+    window.got.resume = { name: f.name, size: f.size, type: f.type, text: await read(f) };
+  });
+  document.getElementById("photos").addEventListener("change", (e) => {
+    window.got.photos = Array.from(e.target.files).map((f) => f.name);
+  });
+  const drop = document.getElementById("drop");
+  drop.addEventListener("dragover", (e) => e.preventDefault());
+  drop.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer.files[0];
+    document.getElementById("dropped").textContent = "dropped " + f.name;
+    window.got.drop = { name: f.name, text: await read(f) };
+  });
+</script>
+</body></html>

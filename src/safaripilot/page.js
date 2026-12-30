@@ -1181,6 +1181,90 @@
 
   const describe = (el) => `${roleOf(el)} ${q(nameOf(el))}`;
 
+  // ---------- file uploads ----------
+  // Python sends each file's bytes as base64 in chunks (a call's arguments are limited in size); the page
+  // keeps them in store.files until "upload" makes File objects and puts them in the file input through a
+  // DataTransfer, so no file picker opens. Upload buttons usually sit next to a hidden <input type=file>,
+  // which is found from the button; with no input anywhere near, the files are dropped on the element.
+  const FILE_SEL = "input[type=file]";
+  const deepAll = (sel, root) => {
+    const out = [...root.querySelectorAll(sel)];
+    for (const el of root.querySelectorAll("*")) {
+      if (el.shadowRoot) out.push(...deepAll(sel, el.shadowRoot));
+      if (isFrame(el)) {
+        const d = sameOriginDoc(el);
+        if (d) out.push(...deepAll(sel, d));
+      }
+    }
+    return out;
+  };
+  const fileInputFor = (el) => {
+    if (!el) {
+      const all = deepAll(FILE_SEL, document).filter((i) => !i.disabled);
+      if (all.length === 1) return all[0];
+      if (!all.length) throw new Error("the page has no file field. Pass the ref of the upload button or drop area");
+      throw new Error(`the page has ${all.length} file fields. Pass the ref of the upload button or area for the one you mean`);
+    }
+    if (el.matches(FILE_SEL)) return el;
+    if (el.control && el.control.matches && el.control.matches(FILE_SEL)) return el.control;
+    const lab = el.closest("label");
+    if (lab && lab.control && lab.control.matches(FILE_SEL)) return lab.control;
+    // The nearest container with exactly one file field: the button's own upload widget.
+    for (let a = el, i = 0; a && i < 6; i++) {
+      const found = deepAll(FILE_SEL, a.shadowRoot || a);
+      if (a.shadowRoot) found.push(...deepAll(FILE_SEL, a));
+      if (found.length === 1) return found[0];
+      if (found.length > 1) break;
+      a = a.parentElement || (a.getRootNode() instanceof a.ownerDocument.defaultView.ShadowRoot ? a.getRootNode().host : null);
+    }
+    return null;
+  };
+  const accepts = (input, f) => {
+    const acc = (input.getAttribute("accept") || "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+    if (!acc.length) return true;
+    const name = f.name.toLowerCase(), type = (f.type || "").toLowerCase();
+    return acc.some((a) => a.startsWith(".") ? name.endsWith(a)
+      : a.endsWith("/*") ? type.startsWith(a.slice(0, -1)) : type === a);
+  };
+  const upload = (el, specs) => {
+    const input = fileInputFor(el);
+    const target = input || el;
+    const win = target.ownerDocument.defaultView;
+    const files = specs.map((f) => {
+      const b64 = ((store.files || {})[f.id] || []).join("");
+      if (store.files) delete store.files[f.id];
+      const bin = win.atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      if (bytes.length !== f.size) throw new Error(`${f.name} didn't arrive whole (${bytes.length} of ${f.size} bytes)`);
+      return new win.File([bytes], f.name, { type: f.type || "", lastModified: f.mtime || Date.now() });
+    });
+    const dt = new win.DataTransfer();
+    files.forEach((f) => dt.items.add(f));
+    const names = files.map((f) => f.name).join(", ");
+    if (input) {
+      if (input.disabled) throw new Error(`${describe(input)} is disabled`);
+      if (files.length > 1 && !input.multiple) throw new Error(`${describe(el || input)} takes one file, not ${files.length}`);
+      badge(`Attaching ${names}`);
+      input.files = dt.files;
+      if (input.files.length !== files.length) throw new Error("the browser didn't take the files");
+      fire(input, "input");
+      fire(input, "change");
+      const bad = files.filter((f) => !accepts(input, f)).map((f) => f.name);
+      const note = bad.length ? `the field asks for ${input.getAttribute("accept")}, and ${bad.join(", ")} isn't that; check the page took it` : null;
+      return { name: describe(el && el !== input ? el : input), field: describe(input), how: "input", note };
+    }
+    badge(`Dropping ${names}`);
+    el.scrollIntoView({ block: "center", behavior: "instant" });
+    const r = el.getBoundingClientRect();
+    const at = { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, dataTransfer: dt };
+    const Drag = win.DragEvent || win.Event;
+    for (const t of ["dragenter", "dragover", "drop"]) fire(el, t, Drag, at);
+    fire(el, "dragleave", Drag, at);
+    return { name: describe(el), how: "drop",
+      note: "there was no file field near it, so the files were dropped on it; check the page shows them" };
+  };
+
   // ---------- dispatch ----------
   const run = () => {
     const A = ARGS || {};
@@ -1282,6 +1366,12 @@
         const el = byRef(A.ref);
         return { note: submitFrom(el) };
       }
+      case "upload_chunk":
+        if (A.first || !store.files) store.files = {};
+        (store.files[A.id] = store.files[A.id] || []).push(String(A.data));
+        return {};
+      case "upload":
+        return upload(A.ref ? byRef(A.ref) : null, A.files || []);
       case "key": {
         // The focused element itself: inside shadow roots and same-origin frames, not their host.
         const target = deepActive(document) || document.body;

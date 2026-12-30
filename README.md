@@ -70,7 +70,7 @@ Just ask Claude: *"open news.ycombinator.com in Safari and summarise the top 5 p
 |---|---|
 | Tabs | `list_tabs`, `new_tab`, `switch_tab`, `close_tab` |
 | Browse | `navigate`, `history` (back, forward, reload), `read_page`, `find`, `get_text`, `scroll`, `wait_for`, `screenshot` |
-| Act | `click` (and double or right click), `type`, `select`, `fill_form`, `hover`, `press_key`, `handle_dialog`, `paste` |
+| Act | `click` (and double or right click), `type`, `select`, `fill_form`, `hover`, `press_key`, `handle_dialog`, `paste`, `upload_file` |
 | By position | `click_at`, `type_at`, and `hover` / `scroll` / `click` with `x`, `y` |
 | Script | `run_js` |
 | Debug | `read_console`, `read_network` |
@@ -95,6 +95,12 @@ that Claude clicks and types into. Each action reports what changed, or the new 
 - **Editors.** `paste(text, ref)` pastes through the clipboard and ⌘V (where `type` doesn't work:
   code editors, rich text, expression boxes), then puts your clipboard back. `press_key(text=…)`
   types with real keystrokes.
+- **File uploads.** `upload_file(paths, ref)` attaches files from your Mac (a resume, a photo) to a
+  file field without opening the file picker. `ref` can be the field, its *Upload*/*Attach* button
+  (the hidden file input next to it is found) or a drop area; with no ref, the page's only file field.
+  safaripilot asks you in a popup before any file leaves your Mac, naming the files and the site;
+  *Always Allow This Folder* adds the folder to `upload_dirs`, and files from there go without asking.
+  Hidden files and folders (like `~/.ssh`) and `~/Library` are never uploaded. Up to 25 MB per call.
 - **run_js** runs JavaScript in the page (top-level `await` works) and returns the result as JSON.
   With `frame="f1"` it runs inside that frame, with the frame's own globals.
   It's an action: read-only mode refuses it, and it only runs on allowed sites.
@@ -113,6 +119,8 @@ that Claude clicks and types into. Each action reports what changed, or the new 
   type or navigate.
 - **Log.** Every call is written to `~/.local/state/safaripilot/audit.jsonl`. Typed text isn't
   logged, only its length. `safaripilot log` shows it.
+- **Uploads ask first.** No file goes to a site unless you click *Upload* in safaripilot's popup, or
+  its folder is in `upload_dirs`. With `prompts = false`, only `upload_dirs` works.
 - **Dialogs.** A page's `confirm()` and `prompt()` are answered *Cancel* unless Claude calls
   `handle_dialog` first, so Claude never accepts something by accident.
 - **When you're done**, you can turn off *Allow JavaScript from Apple Events* again. While it's on,
@@ -142,7 +150,6 @@ script inside each page with AppleScript's `do JavaScript`. That has trade-offs:
   where Safari reports it). There are no bodies, headers, HAR export or request mocking.
 - **Tab ids are `window/index`** (like `6192/3`), because Safari gives tabs no lasting id.
   safaripilot follows a tab when an earlier tab closes, but `list_tabs` always has the current ids.
-- **No file uploads** (Safari won't let a script fill a file input).
 - **The unsaved-changes check is a good guess, not a guarantee.** It fires a synthetic
   `beforeunload` in the page (and its same-site frames) and sees whether a handler asks to stay; the
   browser can't show a dialog for it, but the page's handlers do run. It can't see handlers that
@@ -172,6 +179,7 @@ profile = ""                             # Safari profile Claude uses (e.g. "Per
 prompts = true                           # ask in a popup when Claude needs a site you haven't allowed
 audit_redact_urls = false                # true: leave ?query and #fragment out of the log
 follow_tab = true                        # show the tab Claude works in (only while you're in Safari)
+upload_dirs = []                         # folders Claude may upload files from without asking each time
 dangerously_allow_all_sites = false      # skips the allowlist. Please don't.
 ```
 

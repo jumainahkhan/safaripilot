@@ -1,13 +1,16 @@
 """safaripilot MCP server: lets Claude use the user's real Safari, on the sites they allow."""
 
 import asyncio
+import base64
 import functools
 import inspect
 import json
 import math
+import mimetypes
 import re
 import secrets
 import time
+from pathlib import Path
 from typing import Literal, TypedDict
 from urllib.parse import urlsplit
 
@@ -24,6 +27,7 @@ from .safety import (
     allowed,
     ask_continue_after_stop,
     ask_site,
+    ask_upload,
     audit,
     check_url,
     domain_of,
@@ -31,6 +35,7 @@ from .safety import (
     load_config,
     notify,
     save_grant,
+    set_config_value,
 )
 
 INSTRUCTIONS = """\
@@ -53,7 +58,9 @@ press_key with native=true sends real keystrokes when that matters. Outlines lis
 When something has no ref (canvases, custom widgets), use click_at/type_at/hover/scroll with x, y in CSS \
 pixels of the viewport (a screenshot says how its pixels map to them); scroll with a ref sends wheel events \
 to that element, which is how canvas apps pan and zoom. paste puts long text into the focused editor, and \
-run_js runs JavaScript in the page when nothing else works. When the task is done, close the \
+run_js runs JavaScript in the page when nothing else works. upload_file attaches files from the Mac (a \
+resume, a photo) to a file field without opening the file picker; never click an upload button to pick \
+a file, since the picker it opens can't be used. When the task is done, close the \
 tabs you opened with close_tab, unless the user wants to see the result."""
 
 mcp = MCPServer("safaripilot", instructions=INSTRUCTIONS, version=__version__)
@@ -69,6 +76,8 @@ SILENT_RETRY = 30.0  # a frame that didn't answer is asked again after the page 
 GLOW_WAIT = 5.0  # seconds after a call before the glow dims ("waiting")
 GLOW_RELEASE = 120.0  # seconds without a call before the glow and badge go away
 GLOW_TEXT = "Claude is working in this tab"
+UPLOAD_MAX = 25 * 1024 * 1024  # bytes in one upload_file call
+UPLOAD_CHUNK = 256 * 1024  # base64 characters per call (a call's arguments are limited to about 1 MB)
 MUTATING: set[str] = set()
 
 
@@ -1316,6 +1325,82 @@ async def paste(text: str, ref: str | None = None, tab_id: str | None = None) ->
 
     _, msg = await act(tab, "native", {}, may_navigate=False, run=run)
     return f"Pasted {len(text)} characters into {target}; the clipboard is back as it was.\n{msg}"
+
+
+# ---------- uploads ----------
+
+
+def _upload_paths(paths: list[str]) -> list[Path]:
+    home = Path.home().resolve()
+    out = []
+    for p in paths:
+        path = Path(p).expanduser()
+        if not path.is_absolute():
+            raise ValueError(f"{p}: give the file's full path (like ~/Documents/resume.pdf).")
+        path = path.resolve()
+        if not path.is_file():
+            raise ValueError(f"{p} isn't a file on this Mac.")
+        if any(part.startswith(".") for part in path.parts) or path.is_relative_to(home / "Library"):
+            raise Blocked(
+                "", f"{p} is a hidden or app-data file; safaripilot doesn't upload those. Ask the user to upload it."
+            )
+        out.append(path)
+    if not out:
+        raise ValueError("Pass at least one file path.")
+    total = sum(f.stat().st_size for f in out)
+    if total > UPLOAD_MAX:
+        raise ValueError(f"That's {total / 1e6:.1f} MB; upload_file takes up to {UPLOAD_MAX // 2**20} MB at once.")
+    return out
+
+
+async def _upload_allowed(cfg: Config, files: list[Path], url: str) -> None:
+    dirs = [Path(d).expanduser().resolve() for d in cfg.upload_dirs]
+    if all(any(f.is_relative_to(d) for d in dirs) for f in files):
+        return
+    folders = sorted({str(f.parent) for f in files})
+    hint = f" The user can allow the folder with `safaripilot config set upload_dirs {','.join(folders)}`."
+    if not cfg.prompts:
+        raise Blocked("", f"Uploading from {', '.join(folders)} isn't allowed.{hint}")
+    answer = await asyncio.to_thread(ask_upload, [f.name for f in files], folders, domain_of(url))
+    if answer == "no":
+        raise Blocked("", "The user didn't allow the upload. Ask them how to go on.")
+    if answer == "folder":
+        set_config_value("upload_dirs", [*cfg.upload_dirs, *(d for d in folders if d not in cfg.upload_dirs)])
+
+
+@tool(mutates=True)
+async def upload_file(paths: list[str] | str, ref: str | None = None, tab_id: str | None = None) -> str:
+    """Attach files from the user's Mac (full paths) to a file field, without opening the file picker.
+    ref: the file field, its Upload/Attach button, or the drop area; without one, the page's only file field.
+    The user is asked before files leave the Mac, unless their folder is in upload_dirs."""
+    tab = await resolve(tab_id, act=True)
+    await _hold(tab)
+    files = _upload_paths([paths] if isinstance(paths, str) else paths)
+    cfg = _config()
+    await _upload_allowed(cfg, files, S.known.get(tab.id, ""))
+    specs, first = [], True
+    for f in files:
+        fid = secrets.token_hex(4)
+        data = base64.b64encode(f.read_bytes()).decode()
+        for i in range(0, max(len(data), 1), UPLOAD_CHUNK):
+            chunk = {"id": fid, "data": data[i : i + UPLOAD_CHUNK], "first": first}
+            await page(tab, "upload_chunk", {**chunk, "ref": ref} if ref else chunk)
+            first = False
+        st = f.stat()
+        specs.append(
+            {
+                "id": fid,
+                "name": f.name,
+                "size": st.st_size,
+                "type": mimetypes.guess_type(f.name)[0] or "",
+                "mtime": int(st.st_mtime * 1000),
+            }
+        )
+    r, msg = await act(tab, "upload", {"ref": ref, "files": specs}, may_navigate=False)
+    names = ", ".join(f.name for f in files)
+    into = f"{r['name']} (its file field {r['field']})" if r.get("field") and r["field"] != r["name"] else r["name"]
+    did = "Dropped {} on" if r.get("how") == "drop" else "Attached {} to"
+    return f"{did.format(names)} {into}.\n{msg}"
 
 
 @tool(mutates=True)

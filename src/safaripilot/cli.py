@@ -310,6 +310,8 @@ def config_cmd(args) -> int:
             v = v == "true"
         elif args.key == "allowlist":
             v = [s.strip() for s in args.value.split(",") if s.strip()]
+        elif args.key == "upload_dirs":
+            v = [str(Path(s.strip()).expanduser().resolve()) for s in args.value.split(",") if s.strip()]
         set_config_value(args.key, v)
         load_config()
         print(f"{args.key} = {json.dumps(v)}")
